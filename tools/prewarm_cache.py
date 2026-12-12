@@ -182,6 +182,21 @@ def register_olean_in_db(
         con.close()
 
 
+def prewarm_priority_key(
+    module: str, *, depth: int, reach: int, size_bytes: int
+) -> tuple[int, int, int, int, int, str]:
+    """Schedule shared dependency foundations (`reach > 0`) ahead of leaf-only modules (`reach == 0`).
+
+    This ensures high-fanout prerequisites across all namespaces (OddPerfect, Erdos,
+    EmberEdisonNumberTheory, Goldbach, etc.) are warmed before grinding 100-500 MiB
+    zero-reach leaf `Cuts/Task*` files.
+    """
+    ns = module.split(".")[1] if "." in module else module
+    ns_rank = 0 if ns in ("Goldbach", "Cuts") else 1
+    leaf_rank = 0 if reach > 0 else 1
+    return (leaf_rank, depth, -reach, ns_rank, size_bytes, module)
+
+
 def compute_module_timeout(src_bytes: int, module_timeout_s: int) -> int:
     """Return effective per-module compile timeout in seconds."""
     base = max(60, int(module_timeout_s))
@@ -413,13 +428,11 @@ async def main() -> None:
                 break
             cur = cur.parent
 
-    # Priority tuple: bottom-most layer -> Goldbach/Cuts first -> highest downstream reach -> smallest size
-    def _prio(m: str) -> tuple[int, int, int, int, str]:
-        ns = m.split(".")[1] if "." in m else m
-        ns_rank = 0 if ns in ("Goldbach", "Cuts") else 1
-        return (topo_depth[m], ns_rank, -reach_cache[m], mod_size[m], m)
+    # Priority tuple: shared foundations (reach > 0) before leaf-only modules -> bottom-most layer -> highest reach
+    def _prio(m: str) -> tuple[int, int, int, int, int, str]:
+        return prewarm_priority_key(m, depth=topo_depth[m], reach=reach_cache[m], size_bytes=mod_size[m])
 
-    ready_heap: list[tuple[tuple[int, int, int, int, str], str]] = []
+    ready_heap: list[tuple[tuple[int, int, int, int, int, str], str]] = []
     for m in uncached:
         if in_degree[m] == 0:
             heapq.heappush(ready_heap, (_prio(m), m))

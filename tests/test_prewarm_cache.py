@@ -64,3 +64,17 @@ def test_desired_concurrency_scales_with_mem_max_mb(tmp_path: Path, monkeypatch:
     lanes_heavy, _ = mod.desired_concurrency(db_path, tmp_path, max_lanes=12, mem_max_mb=49152)
     assert lanes_std == 10
     assert lanes_heavy == 5
+
+
+def test_prewarm_priority_schedules_shared_foundations_before_leaf_cuts() -> None:
+    mod = _load_prewarm_module()
+    p_odd_base = mod.prewarm_priority_key(
+        "Conjectures.OddPerfect.RedBOneOutsideHighValuation.Base", depth=0, reach=127, size_bytes=111_937
+    )
+    p_ember_pre = mod.prewarm_priority_key(
+        "Conjectures.EmberEdisonNumberTheory.PrimeGap186Conditional.Preliminaries", depth=0, reach=11, size_bytes=606_688
+    )
+    p_cut_leaf = mod.prewarm_priority_key(
+        "Conjectures.Cuts.Task85ed6f8b6e2169f99c82f19b", depth=0, reach=0, size_bytes=50_000
+    )
+    assert p_odd_base < p_ember_pre < p_cut_leaf
