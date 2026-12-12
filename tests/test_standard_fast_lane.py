@@ -314,6 +314,32 @@ async def test_standard_fast_lane_routes_small_proofs_and_filters_heavy_ones(tmp
         assert r.status_code == 202, r.text
         assert r.json()["tier"] == "standard"
 
+        # 10b. check_statement with > max_external_deps (Dep5 -> 6 transitive non-GRH deps > 4)
+        # still routes to standard (exempt from verify_proof's max_external_deps cap)
+        r = await client.post(
+            "/ci/v4/jobs",
+            headers=web_h,
+            data={
+                "meta": json.dumps(
+                    {
+                        "job_id": "j-stmt-many-comm",
+                        "task_id": "L-goldbach-stmt-many-comm",
+                        "kind": "check_statement",
+                        "tier": "grh",
+                        "module": "Conjectures.Cuts.StmtManyComm",
+                        "frozen_statement": stmt,
+                        "statement_sha256": sha256_text(stmt),
+                        "statement_imports": ["Conjectures.Goldbach.Dep5"],
+                        "submitter": "task-publisher",
+                        "submitted_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+            },
+        )
+        assert r.status_code == 202, r.text
+        assert r.json()["tier"] == "standard"
+        assert len(r.json()["external_imports"]) == 6
+
         # 11. Draining std-1 -> fast-lane automatically falls back to grh!
         dr = await client.post("/api/admin/v1/workers/std-1/drain", headers=adm_h, json={"drain": True})
         assert dr.status_code == 200

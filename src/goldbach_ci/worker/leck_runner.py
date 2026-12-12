@@ -278,37 +278,118 @@ def compute_baseline_identity(base_dir: Path, search_paths: list[Path], baseline
 
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_LECK_MODULE_RE = re.compile(rb'"module"\s*:\s*"([^"\\]+)"')
 
 
-def export_module_leck_bundle(leck_store_dir: Path, module: str) -> bytes | None:
-    """Pack the newest verified Leck record + object for `module` into a portable .tar.gz bundle."""
+def index_leck_records(
+    leck_store_dir: Path,
+    target_modules: set[str] | None = None,
+    *,
+    min_mtime: float | None = None,
+) -> dict[str, tuple[Path, dict]]:
+    """Index newest valid Leck record per module in a single pass.
+
+    When `target_modules` and `min_mtime` are both given (e.g. freshly replayed modules
+    from the current job), inspects only `.leck` files modified since `min_mtime` first;
+    only falls back to scanning older entries (newest-first, with early exit) for any
+    requested modules not found in the fresh window. Avoids O(N * M) directory scans
+    when `cache/leck/records/` holds tens of thousands of historical records.
+    """
     records_dir = leck_store_dir / "records"
     objects_dir = leck_store_dir / "objects"
     if not records_dir.is_dir() or not objects_dir.is_dir():
-        return None
-    best_rec: tuple[float, Path, dict] | None = None
-    for rec_path in records_dir.glob("*.leck"):
-        try:
-            data = json.loads(rec_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if data.get("module") != module:
-            continue
-        obj_sha = str(data.get("object") or "")
-        key_hex = str(data.get("key") or rec_path.stem)
-        if not _HEX64_RE.fullmatch(obj_sha) or not _HEX64_RE.fullmatch(key_hex):
-            continue
-        if not (objects_dir / obj_sha).is_file():
-            continue
-        mtime = rec_path.stat().st_mtime
-        if best_rec is None or mtime > best_rec[0]:
-            best_rec = (mtime, rec_path, data)
+        return {}
+    if target_modules is not None and not target_modules:
+        return {}
 
-    if best_rec is None:
+    best: dict[str, tuple[float, Path, dict]] = {}
+    older_entries: list[tuple[float, str]] = []
+
+    def _inspect_file(path_str: str, mtime: float, wanted: set[str] | None) -> str | None:
+        try:
+            raw = Path(path_str).read_bytes()
+        except OSError:
+            return None
+        if wanted is not None:
+            m = _LECK_MODULE_RE.search(raw)
+            if m is not None:
+                cand_mod = m.group(1).decode("utf-8", errors="ignore")
+                if cand_mod not in wanted:
+                    return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        mod = data.get("module")
+        if not isinstance(mod, str) or (wanted is not None and mod not in wanted):
+            return None
+        obj_sha = str(data.get("object") or "")
+        if not _HEX64_RE.fullmatch(obj_sha):
+            return None
+        if not (objects_dir / obj_sha).is_file():
+            return None
+        prev = best.get(mod)
+        if prev is None or mtime > prev[0]:
+            best[mod] = (mtime, Path(path_str), data)
+        return mod
+
+    try:
+        with os.scandir(records_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".leck"):
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if min_mtime is not None and mtime < min_mtime:
+                    if target_modules is not None:
+                        older_entries.append((mtime, entry.path))
+                    continue
+                _inspect_file(entry.path, mtime, target_modules)
+    except OSError:
+        return {}
+
+    if target_modules is not None and older_entries:
+        missing = target_modules - set(best)
+        if missing:
+            older_entries.sort(key=lambda item: item[0], reverse=True)
+            for mtime, path_str in older_entries:
+                matched = _inspect_file(path_str, mtime, missing)
+                if matched is not None:
+                    missing.discard(matched)
+                    if not missing:
+                        break
+
+    return {mod: (rec_path, data) for mod, (_, rec_path, data) in best.items()}
+
+
+def export_module_leck_bundle(
+    leck_store_dir: Path,
+    module: str,
+    *,
+    record_index: dict[str, tuple[Path, dict]] | None = None,
+) -> bytes | None:
+    """Pack the newest verified Leck record + object for `module` into a portable .tar.gz bundle."""
+    objects_dir = leck_store_dir / "objects"
+    if not objects_dir.is_dir():
         return None
-    _, rec_path, data = best_rec
-    obj_sha = str(data["object"])
+    if record_index is not None:
+        hit = record_index.get(module)
+    else:
+        hit = index_leck_records(leck_store_dir, {module}).get(module)
+    if hit is None:
+        return None
+    rec_path, data = hit
+    obj_sha = str(data.get("object") or "")
+    key_hex = str(data.get("key") or rec_path.stem)
+    if not _HEX64_RE.fullmatch(obj_sha) or not _HEX64_RE.fullmatch(key_hex):
+        return None
     obj_path = objects_dir / obj_sha
+    if not obj_path.is_file():
+        return None
     rec_bytes = rec_path.read_bytes()
     obj_bytes = obj_path.read_bytes()
 
@@ -329,34 +410,23 @@ def export_module_leck_bundle_to_file(
     *,
     compresslevel: int = 1,
     out_manifest: list[str] | None = None,
+    record_index: dict[str, tuple[Path, dict]] | None = None,
 ) -> int | None:
     """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
-    records_dir = leck_store_dir / "records"
     objects_dir = leck_store_dir / "objects"
-    if not records_dir.is_dir() or not objects_dir.is_dir():
+    if not objects_dir.is_dir():
         return None
-    best_rec: tuple[float, Path, dict] | None = None
-    for rec_path in records_dir.glob("*.leck"):
-        try:
-            data = json.loads(rec_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if data.get("module") != module:
-            continue
-        obj_sha = str(data.get("object") or "")
-        if not _HEX64_RE.fullmatch(obj_sha):
-            continue
-        obj_path = objects_dir / obj_sha
-        if not obj_path.is_file():
-            continue
-        mtime = rec_path.stat().st_mtime
-        if best_rec is None or mtime > best_rec[0]:
-            best_rec = (mtime, rec_path, data)
-    if best_rec is None:
+    if record_index is not None:
+        hit = record_index.get(module)
+    else:
+        hit = index_leck_records(leck_store_dir, {module}).get(module)
+    if hit is None:
         return None
-    _, rec_path, data = best_rec
+    rec_path, data = hit
     obj_sha = str(data["object"])
     obj_path = objects_dir / obj_sha
+    if not obj_path.is_file():
+        return None
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=dst_path.parent, prefix=".leck-pkg-")
     os.close(fd)

@@ -219,8 +219,9 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         # Tier routing:
         # 1. check_statement (by actual transitive dependencies):
         #    - Direct or transitive GRH imports (Main/Statements/Lib.*/New.*) -> grh
-        #    - Non-GRH community Conjectures.* imports -> standard fast-lane if enabled & within
-        #      max_external_deps & online, else grh (when route_all_to_grh) or standard
+        #    - Non-GRH community Conjectures.* imports -> standard fast-lane if enabled & online
+        #      (exempt from verify_proof's max_external_deps cap because check_statement only loads
+        #      cached .oleans and runs `leck goal`), else grh (when route_all_to_grh) or standard
         #    - Pure base imports -> dedicated `statement` tier if configured & online; otherwise
         #      fall back to standard fast-lane (if online) -> grh (when route_all_to_grh) -> standard
         # 2. verify_proof / refute:
@@ -236,7 +237,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             if uses_grh and cfg.grh_tier in cfg.tiers:
                 effective_tier = cfg.grh_tier
             elif has_community_deps:
-                if fl_available and len(external_dag) <= fl.max_external_deps:
+                if fl_available:
                     effective_tier = fl.tier
                 elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
                     effective_tier = cfg.grh_tier

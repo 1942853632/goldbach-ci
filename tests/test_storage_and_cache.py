@@ -237,6 +237,62 @@ def test_leck_installed_marker_fast_path_and_self_healing(tmp_path: Path) -> Non
     assert (cache.leck_objects_dir / obj_sha).read_bytes() == obj_bytes
 
 
+def test_index_leck_records_min_mtime_fast_path_and_fallback(tmp_path: Path) -> None:
+    """index_leck_records uses min_mtime fast-path for fresh records and single-pass newest-first fallback."""
+    import os
+
+    from goldbach_ci.worker.leck_runner import index_leck_records
+
+    store = tmp_path / "leck-idx"
+    (store / "objects").mkdir(parents=True)
+    (store / "records").mkdir(parents=True)
+
+    def _put_rec(mod: str, tag: str, mtime: float) -> tuple[str, str]:
+        obj_bytes = f"blob-{mod}-{tag}".encode()
+        obj_sha = hashlib.sha256(obj_bytes).hexdigest()
+        rec_key = hashlib.sha256(f"rec-{mod}-{tag}".encode()).hexdigest()
+        (store / "objects" / obj_sha).write_bytes(obj_bytes)
+        rec_p = store / "records" / f"{rec_key}.leck"
+        rec_p.write_bytes(
+            json.dumps(
+                {"format": 1, "module": mod, "key": rec_key, "object": obj_sha, "bytes": len(obj_bytes), "dependencies": []}
+            ).encode("utf-8")
+        )
+        os.utime(rec_p, (mtime, mtime))
+        return rec_key, obj_sha
+
+    base_t = 1_700_000_000.0
+    # Old unrelated noise + old target with two versions (newer should win)
+    _put_rec("Conjectures.Noise.One", "old", base_t - 500)
+    _put_rec("Conjectures.Test.Older", "v1", base_t - 300)
+    older_v2_key, older_v2_sha = _put_rec("Conjectures.Test.Older", "v2", base_t - 100)
+    # Freshly replayed module
+    fresh_key, fresh_sha = _put_rec("Conjectures.Test.Fresh", "new", base_t + 10)
+
+    # 1. Pure fresh lookup hits min_mtime fast-path without needing older records
+    idx_fresh = index_leck_records(store, {"Conjectures.Test.Fresh"}, min_mtime=base_t)
+    assert set(idx_fresh.keys()) == {"Conjectures.Test.Fresh"}
+    assert idx_fresh["Conjectures.Test.Fresh"][0].name == f"{fresh_key}.leck"
+    assert idx_fresh["Conjectures.Test.Fresh"][1]["object"] == fresh_sha
+
+    # 2. Mixed fresh + older lookup falls back in one pass and selects newest older version
+    idx_mixed = index_leck_records(
+        store, {"Conjectures.Test.Fresh", "Conjectures.Test.Older"}, min_mtime=base_t
+    )
+    assert set(idx_mixed.keys()) == {"Conjectures.Test.Fresh", "Conjectures.Test.Older"}
+    assert idx_mixed["Conjectures.Test.Older"][0].name == f"{older_v2_key}.leck"
+    assert idx_mixed["Conjectures.Test.Older"][1]["object"] == older_v2_sha
+
+    # 3. Export via prebuilt record_index works identically without scanning
+    dst = tmp_path / "via-index.leck.tar.gz"
+    manifest: list[str] = []
+    sz = export_module_leck_bundle_to_file(
+        store, "Conjectures.Test.Older", dst, out_manifest=manifest, record_index=idx_mixed
+    )
+    assert sz is not None and sz > 0
+    assert sorted(manifest) == sorted([f"objects/{older_v2_sha}", f"records/{older_v2_key}.leck"])
+
+
 async def test_worker_local_leck_hit_unpacks_once_then_skips(tmp_path: Path, monkeypatch) -> None:
     """Repeated local hits on `.leck.tar.gz` must NOT re-extract on subsequent jobs."""
     from goldbach_ci.shared.config import WorkerConfig

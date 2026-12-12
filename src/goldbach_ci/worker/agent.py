@@ -65,6 +65,7 @@ from .leck_runner import (
     LeckRunner,
     discover_base_olean_dirs,
     export_module_leck_bundle_to_file,
+    index_leck_records,
     install_leck_bundle_manifest,
 )
 from .sandbox import SandboxRunner, sandbox_cpu_observer
@@ -1143,6 +1144,7 @@ class WorkerAgent:
             for p in src_root.rglob("*.lean")
             for imp in parse_imports_fast(p.read_text(encoding="utf-8", errors="replace"))
         )
+        replay_wall_t0 = time.time()
         leck_out = await self.leck.verify_submission(
             kind=lease.kind.value,
             module=lease.module,
@@ -1239,6 +1241,15 @@ class WorkerAgent:
                     )
                 leck_upload_dir = job_tmp / "_leck_upload"
                 leck_upload_dir.mkdir(parents=True, exist_ok=True)
+                leck_record_index = (
+                    index_leck_records(
+                        leck_store,
+                        {mod for mod, _ in leck_targets},
+                        min_mtime=replay_wall_t0 - 5.0,
+                    )
+                    if leck_targets
+                    else {}
+                )
 
                 def _pack_one_leck(
                     item: tuple[str, str],
@@ -1250,7 +1261,12 @@ class WorkerAgent:
                     leck_dst = leck_upload_dir / f"{ckey}.leck.tar.gz"
                     manifest: list[str] = []
                     size = export_module_leck_bundle_to_file(
-                        leck_store, mod, leck_dst, compresslevel=1, out_manifest=manifest
+                        leck_store,
+                        mod,
+                        leck_dst,
+                        compresslevel=1,
+                        out_manifest=manifest,
+                        record_index=leck_record_index,
                     )
                     if size is None:
                         return None
