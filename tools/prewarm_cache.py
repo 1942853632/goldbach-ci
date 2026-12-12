@@ -269,8 +269,14 @@ async def main() -> None:
     parser.add_argument(
         "--mem-max-mb",
         type=int,
-        default=24576,
-        help="cgroup MemoryMax in MiB per compile lane (default 24576)",
+        default=65536,
+        help="cgroup MemoryMax in MiB per compile lane (default 65536)",
+    )
+    parser.add_argument(
+        "--mem-swap-mb",
+        type=int,
+        default=0,
+        help="cgroup MemorySwapMax in MiB per compile lane (default 0 = 1:1 with --mem-max-mb)",
     )
     parser.add_argument(
         "--tasks-max",
@@ -601,7 +607,7 @@ async def main() -> None:
 
         timeout_s = compute_module_timeout(mod_size[mod], args.module_timeout)
         mem_max_mb = max(4096, int(args.mem_max_mb))
-        mem_swap_mb = max(16384, mem_max_mb // 2)
+        mem_swap_mb = max(16384, int(args.mem_swap_mb)) if int(args.mem_swap_mb) > 0 else max(16384, mem_max_mb)
         tasks_max = max(1024, int(args.tasks_max))
         unit_name = f"gbci-prewarm-{uuid.uuid4().hex[:12]}"
         cmd = [

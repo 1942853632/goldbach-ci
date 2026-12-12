@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/goldbach-ci-v4/master.env
-ExecStart=/opt/goldbach-ci-v4/.venv/bin/python /opt/goldbach-ci-v4/tools/prewarm_cache.py --max-lanes 3 --threads 2
+ExecStart=/opt/goldbach-ci-v4/.venv/bin/python /opt/goldbach-ci-v4/tools/prewarm_cache.py --max-lanes 4 --threads 4 --module-timeout 3600 --mem-max-mb 65536 --mem-swap-mb 65536 --tasks-max 4096
 Nice=15
 IOSchedulingClass=idle
 Restart=no
