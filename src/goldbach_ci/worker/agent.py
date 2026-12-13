@@ -31,7 +31,14 @@ import goldbach_ci as _goldbach_ci_pkg
 
 from .. import __version__
 from ..shared.config import WorkerConfig
-from ..shared.hashing import compute_cache_key, md5_b64_file, sha256_and_md5_b64_file, sha256_bytes, sha256_file
+from ..shared.hashing import (
+    OleanPartDigest,
+    compute_cache_key,
+    md5_b64_file,
+    sha256_and_md5_b64_file,
+    sha256_bytes,
+    sha256_file,
+)
 from ..shared.policy import extract_and_validate_tar_gz, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import (
     ActiveJobProgress,
@@ -1014,6 +1021,8 @@ class WorkerAgent:
         # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
         base_olean_dirs = discover_base_olean_dirs(self.base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
+        precomputed_olean_digests: dict[str, OleanPartDigest] = {}
+        ext_cache_keys: dict[str, str] = {}
         dep_err = await self._prepare_official_deps(
             lease=lease,
             src_root=src_root,
@@ -1027,6 +1036,8 @@ class WorkerAgent:
             stage_budget=stage_budget,
             fetch_started_at=t_fetch,
             is_statement=False,
+            precomputed_olean_digests=precomputed_olean_digests,
+            ext_cache_keys_out=ext_cache_keys,
         )
         if dep_err is not None:
             return dep_err, artifact_paths
@@ -1181,6 +1192,8 @@ class WorkerAgent:
             )
         entry_rel = (lease.entry_file or relpath_from_module(lease.module)).removeprefix("lean/")
         all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
+        for cm in sub_res.compiled.values():
+            precomputed_olean_digests.update(cm.olean_part_digests)
         uses_grh = lease.tier == "grh" or any(
             is_grh_import(imp)
             for p in src_root.rglob("*.lean")
@@ -1211,6 +1224,9 @@ class WorkerAgent:
             submission_module_count=total_sub_modules,
             submission_modules=set(lease.submission_dag.keys()),
             stage_fn=lambda detail: self._set_stage(JobPhase.REPLAYING.value, detail),
+            precomputed_olean_digests=precomputed_olean_digests,
+            cache_key_by_module=ext_cache_keys,
+            on_olean_hashed=self.cache.put_olean_sha256,
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
@@ -1280,9 +1296,21 @@ class WorkerAgent:
                 published: list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]] = []
                 for mod, cm in sub_res.compiled.items():
                     ckey = all_keys[mod]
+                    pre_d = cm.olean_part_digests.get(str(cm.olean_path))
+                    can_reuse = (
+                        pre_d is not None
+                        and cm.olean_sha256 is not None
+                        and cm.olean_md5_b64 is not None
+                        and pre_d.matches_path(cm.olean_path)
+                    )
                     cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
                     self.cache.pin_pending_upload(ckey, ArtifactKind.OLEAN)
-                    sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                    if can_reuse and cached_p.stat().st_size == cm.olean_bytes:
+                        sha_hex, md5_b64 = cm.olean_sha256, cm.olean_md5_b64
+                        assert sha_hex is not None and md5_b64 is not None
+                    else:
+                        sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                    self.cache.put_olean_sha256(ckey, sha_hex, cm.olean_bytes, md5_b64=md5_b64)
                     published.append(
                         (
                             (ckey, ArtifactKind.OLEAN),
@@ -1392,6 +1420,8 @@ class WorkerAgent:
         stage_budget: Callable[[int], float],
         fetch_started_at: float | None = None,
         is_statement: bool = False,
+        precomputed_olean_digests: dict[str, OleanPartDigest] | None = None,
+        ext_cache_keys_out: dict[str, str] | None = None,
     ) -> JobResultRequest | None:
         """Fetch cached official community `.olean`s or cold-compile missing ones from pinned sources.
 
@@ -1413,6 +1443,8 @@ class WorkerAgent:
         ext_keys = self._compute_dag_cache_keys(
             lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
         )
+        if ext_cache_keys_out is not None:
+            ext_cache_keys_out.update(ext_keys)
 
         cached_ext_modules: set[str] = set()
         remote_queries: list[CacheKeyQuery] = []
@@ -1431,7 +1463,14 @@ class WorkerAgent:
                         hit_size = 0
                     self._oss_traffic.record_local_saved(ArtifactKind.OLEAN.value, hit_size, 1)
                     rel = relpath_from_module(mod).removeprefix("lean/")
-                    self.cache.link_or_copy(hit, out_root / Path(rel).with_suffix(".olean"))
+                    out_olean = out_root / Path(rel).with_suffix(".olean")
+                    self.cache.link_or_copy(hit, out_olean)
+                    if precomputed_olean_digests is not None:
+                        cached_sha = self.cache.get_olean_sha256(ckey, expected_size=hit_size)
+                        if cached_sha is not None:
+                            digest_rec = OleanPartDigest.from_path(out_olean, cached_sha)
+                            if digest_rec is not None:
+                                precomputed_olean_digests[str(out_olean)] = digest_rec
                     cached_ext_modules.add(mod)
                     metrics.cache_hits += 1
                     if not is_statement:
@@ -1525,6 +1564,7 @@ class WorkerAgent:
                             )
                             if cancel_event.is_set():
                                 return
+                            actual_sha: str | None = None
                             if grant.sha256:
                                 actual_sha = await asyncio.to_thread(sha256_bytes, data)
                                 if actual_sha != grant.sha256:
@@ -1535,13 +1575,22 @@ class WorkerAgent:
                                     # do NOT keep a duplicate .leck.tar.gz copy in cache/olean/ (OSS already stores it).
                                     await asyncio.to_thread(_install_and_mark_leck, grant.cache_key, data)
                                 return
+                            if grant.kind == ArtifactKind.OLEAN and actual_sha is None:
+                                actual_sha = await asyncio.to_thread(sha256_bytes, data)
                             stored = await asyncio.to_thread(self.cache.put_bytes, grant.kind, grant.cache_key, data)
+                            if grant.kind == ArtifactKind.OLEAN and actual_sha is not None:
+                                await asyncio.to_thread(
+                                    self.cache.put_olean_sha256, grant.cache_key, actual_sha, len(data)
+                                )
                             mod = ckey_to_mod.get(grant.cache_key)
                             if mod and grant.kind == ArtifactKind.OLEAN:
                                 rel = relpath_from_module(mod).removeprefix("lean/")
-                                await asyncio.to_thread(
-                                    self.cache.link_or_copy, stored, out_root / Path(rel).with_suffix(".olean")
-                                )
+                                out_olean = out_root / Path(rel).with_suffix(".olean")
+                                await asyncio.to_thread(self.cache.link_or_copy, stored, out_olean)
+                                if precomputed_olean_digests is not None and actual_sha is not None:
+                                    digest_rec = OleanPartDigest.from_path(out_olean, actual_sha)
+                                    if digest_rec is not None:
+                                        precomputed_olean_digests[str(out_olean)] = digest_rec
                                 cached_ext_modules.add(mod)
                                 metrics.cache_hits += 1
 
@@ -1730,10 +1779,24 @@ class WorkerAgent:
         def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
             published: list[tuple[str, Path, ArtifactDescriptor]] = []
             for mod, cm in dep_res.compiled.items():
+                if precomputed_olean_digests is not None:
+                    precomputed_olean_digests.update(cm.olean_part_digests)
                 ckey = ext_keys[mod]
+                pre_d = cm.olean_part_digests.get(str(cm.olean_path))
+                can_reuse = (
+                    pre_d is not None
+                    and cm.olean_sha256 is not None
+                    and cm.olean_md5_b64 is not None
+                    and pre_d.matches_path(cm.olean_path)
+                )
                 cached_p = self.cache.put_from_file(ArtifactKind.OLEAN, ckey, cm.olean_path)
                 self.cache.pin_pending_upload(ckey, ArtifactKind.OLEAN)
-                sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                if can_reuse and cached_p.stat().st_size == cm.olean_bytes:
+                    sha_hex, md5_b64 = cm.olean_sha256, cm.olean_md5_b64
+                    assert sha_hex is not None and md5_b64 is not None
+                else:
+                    sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
+                self.cache.put_olean_sha256(ckey, sha_hex, cm.olean_bytes, md5_b64=md5_b64)
                 published.append(
                     (
                         ckey,

@@ -64,6 +64,7 @@ class SharedLocalCache:
     ) -> None:
         self.root = root_dir.resolve()
         self.olean_dir = self.root / "olean"
+        self.olean_hashes_dir = self.root / "olean_hashes"
         self.leck_dir = self.root / "leck"
         self.leck_records_dir = self.leck_dir / "records"
         self.leck_objects_dir = self.leck_dir / "objects"
@@ -83,6 +84,7 @@ class SharedLocalCache:
         self._inproc_prune_lock = threading.Lock()
         for d in (
             self.olean_dir,
+            self.olean_hashes_dir,
             self.leck_records_dir,
             self.leck_objects_dir,
             self.leck_installed_dir,
@@ -156,6 +158,65 @@ class SharedLocalCache:
 
     def leck_installed_marker_path(self, cache_key: str) -> Path:
         return self.leck_installed_dir / f"{cache_key}.json"
+
+    def olean_hash_path(self, cache_key: str) -> Path:
+        return self.olean_hashes_dir / f"{cache_key}.json"
+
+    def put_olean_sha256(
+        self,
+        cache_key: str,
+        sha256: str,
+        size_bytes: int,
+        *,
+        md5_b64: str | None = None,
+    ) -> Path:
+        """Persist a tiny sidecar recording the SHA-256 of an immutable cached `.olean`."""
+        self.olean_hashes_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.olean_hash_path(cache_key)
+        doc: dict[str, object] = {"sha256": sha256, "size": int(size_bytes)}
+        if md5_b64:
+            doc["md5_b64"] = md5_b64
+        payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.olean_hashes_dir, prefix=".ohash-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dst)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        return dst
+
+    def get_olean_sha256(self, cache_key: str, *, expected_size: int | None = None) -> str | None:
+        """Return cached SHA-256 for `cache_key.olean` if sidecar is valid and size matches."""
+        p = self.olean_hash_path(cache_key)
+        if not p.is_file() or p.is_symlink():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            p.unlink(missing_ok=True)
+            return None
+        if not isinstance(data, dict):
+            p.unlink(missing_ok=True)
+            return None
+        sha = data.get("sha256")
+        size = data.get("size")
+        if (
+            not isinstance(sha, str)
+            or len(sha) != 64
+            or any(c not in "0123456789abcdef" for c in sha)
+            or not isinstance(size, int)
+            or size < 0
+        ):
+            p.unlink(missing_ok=True)
+            return None
+        if expected_size is not None and size != expected_size:
+            p.unlink(missing_ok=True)
+            return None
+        return sha
 
     def pending_upload_path(self, cache_key: str, kind: ArtifactKind) -> Path:
         return self.pending_upload_dir / f"{cache_key}.{kind.value}.json"
@@ -611,6 +672,12 @@ class SharedLocalCache:
                                 marker.unlink(missing_ok=True)
                             except OSError:
                                 pass
+                    elif p.name.endswith(".olean"):
+                        ckey = p.name[: -len(".olean")]
+                        try:
+                            self.olean_hash_path(ckey).unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
             _evict_from(eligible_candidates)
 
@@ -672,6 +739,10 @@ class SharedLocalCache:
                     pass
                 except OSError:
                     pass
+            try:
+                self.olean_hash_path(ckey).unlink(missing_ok=True)
+            except OSError:
+                pass
 
             marker = self.leck_installed_marker_path(ckey)
             if marker.is_file() and not marker.is_symlink():

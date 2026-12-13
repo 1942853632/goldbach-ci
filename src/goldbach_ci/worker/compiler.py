@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..shared.hashing import OleanPartDigest, hash_olean_parts
 from ..shared.policy import relpath_from_module
 from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compile_profile
 from .sandbox import SIG_XFSZ, ExecResult, SandboxRunner, format_exec_failure, format_mem_peak
@@ -72,6 +73,9 @@ class CompiledModule:
     olean_bytes: int
     peak_ram_mb: float = 0.0
     peak_swap_mb: float = 0.0
+    olean_sha256: str | None = None
+    olean_md5_b64: str | None = None
+    olean_part_digests: dict[str, OleanPartDigest] = field(default_factory=dict)
 
 
 @dataclass
@@ -397,6 +401,13 @@ class DagCompiler:
                         dyn_slots,
                     )
                 size = olean_file.stat().st_size
+                part_digests = await asyncio.to_thread(
+                    hash_olean_parts,
+                    olean_file,
+                    lock_readonly_posix=True,
+                    include_md5=True,
+                )
+                primary_digest = part_digests.get(str(olean_file))
                 cm = CompiledModule(
                     module=mod,
                     olean_path=olean_file,
@@ -405,6 +416,9 @@ class DagCompiler:
                     peak_ram_mb=res.peak_ram_mb,
                     peak_swap_mb=res.peak_swap_mb,
                     olean_bytes=size,
+                    olean_sha256=primary_digest.sha256 if primary_digest is not None else None,
+                    olean_md5_b64=primary_digest.md5_b64 if primary_digest is not None else None,
+                    olean_part_digests=part_digests,
                 )
                 return mod, cm, None, "", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots
 

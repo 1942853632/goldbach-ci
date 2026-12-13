@@ -1,3 +1,3 @@
 """Goldbach CI v4 package."""
 
-__version__ = "4.5.12"
+__version__ = "4.5.13"

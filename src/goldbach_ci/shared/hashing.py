@@ -5,11 +5,102 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 CACHE_KEY_VERSION = "goldbach-ci-v2-cache-v1"
+
+
+@dataclass(frozen=True)
+class OleanPartDigest:
+    """Stat-bound cryptographic digest of an `.olean` (or `.server`/`.private`) file.
+
+    Reused across compile -> `leck match` prepared.json -> OSS upload only when the target
+    path still has the exact same `(st_dev, st_ino, st_size, st_mtime_ns)` tuple, avoiding
+    redundant multi-GiB cold disk reads while remaining tamper- and mutation-safe.
+    """
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    sha256: str
+    md5_b64: str | None = None
+
+    @classmethod
+    def from_path(
+        cls,
+        path: Path,
+        sha256: str,
+        *,
+        md5_b64: str | None = None,
+    ) -> OleanPartDigest | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return cls(
+            dev=st.st_dev,
+            ino=st.st_ino,
+            size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            sha256=sha256,
+            md5_b64=md5_b64,
+        )
+
+    def matches_path(self, path: Path) -> bool:
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        return (
+            st.st_dev == self.dev
+            and st.st_ino == self.ino
+            and st.st_size == self.size
+            and st.st_mtime_ns == self.mtime_ns
+        )
+
+
+def olean_part_paths(olean_path: Path) -> list[Path]:
+    """Return `[olean]` plus `[server, private]` when Lean emitted split `.olean` parts."""
+    parts = [olean_path]
+    priv = Path(str(olean_path) + ".private")
+    srv = Path(str(olean_path) + ".server")
+    if priv.is_file() and srv.is_file():
+        parts.extend([srv, priv])
+    return parts
+
+
+def hash_olean_parts(
+    olean_path: Path,
+    *,
+    lock_readonly_posix: bool = False,
+    include_md5: bool = True,
+) -> dict[str, OleanPartDigest]:
+    """Hash `.olean` (plus optional `.server`/`.private`) while hot in OS page cache.
+
+    When `lock_readonly_posix=True`, sets `0o444` on POSIX before statting so later
+    sandboxed `lean` processes cannot mutate already-compiled outputs in place.
+    """
+    digests: dict[str, OleanPartDigest] = {}
+    parts = olean_part_paths(olean_path)
+    for idx, part in enumerate(parts):
+        if lock_readonly_posix and os.name == "posix":
+            try:
+                os.chmod(part, 0o444)
+            except OSError:
+                pass
+        if idx == 0 and include_md5:
+            sha_hex, md5_b64 = sha256_and_md5_b64_file(part)
+        else:
+            sha_hex, md5_b64 = sha256_file(part), None
+        d = OleanPartDigest.from_path(part, sha_hex, md5_b64=md5_b64)
+        if d is not None:
+            digests[str(part)] = d
+    return digests
 
 
 def sha256_bytes(data: bytes) -> str:

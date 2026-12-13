@@ -13,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover - Windows dev hosts
     fcntl = None  # type: ignore[assignment]
 
-from ..shared.hashing import sha256_file
+from ..shared.hashing import OleanPartDigest, olean_part_paths, sha256_file
 from ..shared.policy import is_base_import, is_grh_import, parse_imports_fast, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
 from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak
@@ -737,6 +737,9 @@ class LeckRunner:
         submission_module_count: int | None = None,
         submission_modules: set[str] | None = None,
         stage_fn: Callable[[str], None] | None = None,
+        precomputed_olean_digests: Mapping[str, OleanPartDigest] | None = None,
+        cache_key_by_module: Mapping[str, str] | None = None,
+        on_olean_hashed: Callable[[str, str, int], object] | None = None,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
@@ -772,34 +775,58 @@ class LeckRunner:
         # so multi-GiB proof bundles (e.g. 800-900 MiB Cut .oleans) never block the
         # asyncio event loop and starve worker heartbeats / lease renewals.
         mod_names = list(dict.fromkeys([*(compiled_modules or []), module]))
+        pre_map = precomputed_olean_digests or {}
+        ckey_map = cache_key_by_module or {}
 
-        def _prepare_manifest_sync() -> tuple[list[str], bool, int]:
+        def _prepare_manifest_sync() -> tuple[list[str], bool, int, int, int, float]:
+            t_prep = time.monotonic()
             hash_items: list[tuple[str, Path, list[Path]]] = []
             for mod_name in mod_names:
                 rel = relpath_from_module(mod_name).removeprefix("lean/")
                 olean = (out_root / rel).with_suffix(".olean")
                 if not olean.is_file():
                     continue
-                parts = [olean]
-                priv = Path(str(olean) + ".private")
-                srv = Path(str(olean) + ".server")
-                if priv.is_file() and srv.is_file():
-                    parts.extend([srv, priv])
-                hash_items.append((mod_name, olean, parts))
+                hash_items.append((mod_name, olean, olean_part_paths(olean)))
 
-            def _hash_one(item: tuple[str, Path, list[Path]]) -> dict[str, object]:
+            def _hash_one(item: tuple[str, Path, list[Path]]) -> tuple[dict[str, object], int, int]:
                 mod_name, olean, parts = item
-                return {
-                    "name": mod_name,
-                    "path": str(olean),
-                    "sha256": [sha256_file(p) for p in parts],
-                }
+                shas: list[str] = []
+                reused_cnt = 0
+                hashed_cnt = 0
+                for idx, p in enumerate(parts):
+                    pre = pre_map.get(str(p))
+                    if pre is not None and pre.matches_path(p):
+                        shas.append(pre.sha256)
+                        reused_cnt += 1
+                    else:
+                        digest = sha256_file(p)
+                        shas.append(digest)
+                        hashed_cnt += 1
+                        if idx == 0 and on_olean_hashed is not None:
+                            ckey = ckey_map.get(mod_name)
+                            if ckey:
+                                try:
+                                    on_olean_hashed(ckey, digest, p.stat().st_size)
+                                except OSError:
+                                    pass
+                return (
+                    {
+                        "name": mod_name,
+                        "path": str(olean),
+                        "sha256": shas,
+                    },
+                    reused_cnt,
+                    hashed_cnt,
+                )
 
             if len(hash_items) > 1:
                 with ThreadPoolExecutor(max_workers=min(4, len(hash_items))) as pool:
-                    prepared_modules = list(pool.map(_hash_one, hash_items))
+                    results = list(pool.map(_hash_one, hash_items))
             else:
-                prepared_modules = [_hash_one(it) for it in hash_items]
+                results = [_hash_one(it) for it in hash_items]
+            prepared_modules = [r[0] for r in results]
+            parts_reused = sum(r[1] for r in results)
+            parts_hashed = sum(r[2] for r in results)
 
             eff_uses_grh = uses_grh
             if not eff_uses_grh and goal_imports:
@@ -837,11 +864,18 @@ class LeckRunner:
             prepared_file_local = work_dir / "prepared.json"
             prepared_file_local.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
             _ensure_leck_store_dirs(leck_store_dir)
-            return b_mods, eff_uses_grh, len(prepared_modules)
+            return b_mods, eff_uses_grh, len(prepared_modules), parts_reused, parts_hashed, time.monotonic() - t_prep
 
         if stage_fn is not None and len(mod_names) > 1:
             stage_fn(f"hashing {len(mod_names)} modules for leck")
-        baseline_mods, uses_grh, prepared_mod_count = await asyncio.to_thread(_prepare_manifest_sync)
+        baseline_mods, uses_grh, prepared_mod_count, parts_reused, parts_hashed, prep_wall_s = await asyncio.to_thread(
+            _prepare_manifest_sync
+        )
+        if prepared_mod_count > 1 or prep_wall_s >= 1.0:
+            log_fn(
+                f"[LECK] Prepared {prepared_mod_count} modules for replay "
+                f"(reused={parts_reused} hashed={parts_hashed} wall={prep_wall_s:.2f}s)"
+            )
         prepared_file = work_dir / "prepared.json"
 
         max_peak_mem_mb = 0.0
