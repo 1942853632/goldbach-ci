@@ -60,6 +60,7 @@ class SharedLocalCache:
         ephemeral_max_age_s: float = 24 * 3600.0,
         ephemeral_sweep_interval_s: float = 300.0,
         pending_upload_orphan_ttl_s: float = 12 * 3600.0,
+        pending_upload_max_ttl_s: float = 24 * 3600.0,
         unreferenced_leck_grace_s: float = 12 * 3600.0,
     ) -> None:
         self.root = root_dir.resolve()
@@ -80,6 +81,7 @@ class SharedLocalCache:
         self.ephemeral_max_age_s = max(60.0, float(ephemeral_max_age_s))
         self.ephemeral_sweep_interval_s = max(0.0, float(ephemeral_sweep_interval_s))
         self.pending_upload_orphan_ttl_s = max(60.0, float(pending_upload_orphan_ttl_s))
+        self.pending_upload_max_ttl_s = max(self.pending_upload_orphan_ttl_s, float(pending_upload_max_ttl_s))
         self.unreferenced_leck_grace_s = max(60.0, float(unreferenced_leck_grace_s))
         self._inproc_prune_lock = threading.Lock()
         for d in (
@@ -120,6 +122,25 @@ class SharedLocalCache:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_file():
             return dst
+        if os.name == "posix" and src.is_file() and not src.is_symlink():
+            # Zero-copy atomic hardlink on the same filesystem: take root ownership and
+            # lock 0o444 first so sandboxed processes can never mutate the shared inode.
+            try:
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    os.chown(src, 0, 0)
+            except OSError:
+                pass
+            try:
+                os.chmod(src, 0o444)
+            except OSError:
+                pass
+            tmp_link = dst.parent / f".cache-link-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}"
+            try:
+                os.link(src, tmp_link)
+                os.replace(tmp_link, dst)
+                return dst
+            except OSError:
+                tmp_link.unlink(missing_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".cache-")
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -286,8 +307,11 @@ class SharedLocalCache:
             pid = int(data.get("pid") or 0)
             created_at = float(data.get("created_at") or 0.0)
             age_s = max(0.0, now - created_at) if created_at > 0 else self.pending_upload_orphan_ttl_s
-            # Only reap dead-worker orphan markers once they exceed the orphan TTL.
-            if age_s >= self.pending_upload_orphan_ttl_s and not _pid_alive(pid):
+            # Unconditionally reap pins exceeding the hard max TTL (even if the long-lived
+            # worker process is still alive) as well as dead-worker orphan markers past orphan TTL.
+            if age_s >= self.pending_upload_max_ttl_s or (
+                age_s >= self.pending_upload_orphan_ttl_s and not _pid_alive(pid)
+            ):
                 marker.unlink(missing_ok=True)
                 continue
             if not ckey:

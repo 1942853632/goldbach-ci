@@ -211,10 +211,12 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     )
                 )
                 # Opportunistically attach paired Leck replay bundle right next to .olean for trusted workers
+                # (skip for check_statement jobs which only run `leck goal` and never replay proof records)
                 if (
                     item.kind == ArtifactKind.OLEAN
                     and cfg.cache.remote_sync
                     and claims.trust == TrustLevel.TRUSTED
+                    and row["kind"] != JobKind.CHECK_STATEMENT.value
                 ):
                     leck_cached = master_store.lookup_cache_object(item.cache_key, ArtifactKind.LECK_RECORD)
                     if leck_cached is not None:

@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
@@ -384,20 +384,43 @@ def index_leck_records(
     return {mod: (rec_path, data) for mod, (_, rec_path, data) in best.items()}
 
 
+def _load_leck_record_by_key(leck_store_dir: Path, record_key: str) -> tuple[Path, dict] | None:
+    """Directly load a single Leck record by its exact 64-hex key (O(1), zero scan)."""
+    key = (record_key or "").strip()
+    if not _HEX64_RE.fullmatch(key):
+        return None
+    rec_path = leck_store_dir / "records" / f"{key}.leck"
+    if not rec_path.is_file():
+        return None
+    try:
+        data = json.loads(rec_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    obj_sha = str(data.get("object") or "")
+    if not _HEX64_RE.fullmatch(obj_sha):
+        return None
+    return rec_path, data
+
+
 def export_module_leck_bundle(
     leck_store_dir: Path,
     module: str,
     *,
     record_index: dict[str, tuple[Path, dict]] | None = None,
+    record_key: str | None = None,
 ) -> bytes | None:
-    """Pack the newest verified Leck record + object for `module` into a portable .tar.gz bundle."""
+    """Pack a verified Leck record + object for `module` into a portable .tar.gz bundle."""
     objects_dir = leck_store_dir / "objects"
     if not objects_dir.is_dir():
         return None
-    if record_index is not None:
-        hit = record_index.get(module)
-    else:
-        hit = index_leck_records(leck_store_dir, {module}).get(module)
+    hit = _load_leck_record_by_key(leck_store_dir, record_key) if record_key else None
+    if hit is None:
+        if record_index is not None:
+            hit = record_index.get(module)
+        else:
+            hit = index_leck_records(leck_store_dir, {module}).get(module)
     if hit is None:
         return None
     rec_path, data = hit
@@ -429,15 +452,18 @@ def export_module_leck_bundle_to_file(
     compresslevel: int = 1,
     out_manifest: list[str] | None = None,
     record_index: dict[str, tuple[Path, dict]] | None = None,
+    record_key: str | None = None,
 ) -> int | None:
     """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
     objects_dir = leck_store_dir / "objects"
     if not objects_dir.is_dir():
         return None
-    if record_index is not None:
-        hit = record_index.get(module)
-    else:
-        hit = index_leck_records(leck_store_dir, {module}).get(module)
+    hit = _load_leck_record_by_key(leck_store_dir, record_key) if record_key else None
+    if hit is None:
+        if record_index is not None:
+            hit = record_index.get(module)
+        else:
+            hit = index_leck_records(leck_store_dir, {module}).get(module)
     if hit is None:
         return None
     rec_path, data = hit
@@ -484,10 +510,14 @@ def _ensure_leck_store_dirs(leck_store_dir: Path) -> tuple[Path, Path]:
         leck_store_dir,
         records_dir,
         objects_dir,
+        leck_store_dir / "locks",
+        leck_store_dir / "staging",
         queries_dir,
         queries_dir / "records",
         queries_dir / "objects",
         queries_dir / "goals",
+        queries_dir / "locks",
+        queries_dir / "staging",
     ):
         d.mkdir(parents=True, exist_ok=True)
         try:
@@ -645,6 +675,13 @@ def install_leck_bundle_manifest(leck_store_dir: Path, bundle_bytes: bytes) -> l
             installed_relpaths.append(f"{kind_dir}/{fname}")
             target = dst_dir / fname
             if target.is_file():
+                if os.name == "posix":
+                    try:
+                        st = target.stat()
+                        if (st.st_mode & 0o444) != 0o444:
+                            os.chmod(target, 0o644)
+                    except OSError:
+                        pass
                 try:
                     os.utime(target, None)
                 except OSError:
@@ -684,6 +721,7 @@ class LeckOutcome:
     final_profile: tuple[int, int] = (1, 1)
     goal_id: str | None = None
     replayed_modules: set[str] | None = None
+    module_leck_keys: dict[str, str] = field(default_factory=dict)
 
 
 class LeckRunner:
@@ -1171,6 +1209,14 @@ class LeckRunner:
                 for m in (report.get("rests_on") or [])
                 if isinstance(m, dict) and m.get("module")
             ]
+            module_leck_keys: dict[str, str] = {}
+            for m in report.get("modules") or ():
+                if not isinstance(m, dict):
+                    continue
+                mname = str(m.get("name") or m.get("module") or "").strip()
+                mkey = str(m.get("key") or "").strip()
+                if mname and _HEX64_RE.fullmatch(mkey):
+                    module_leck_keys[mname] = mkey
             entry_sha = await asyncio.to_thread(sha256_file, entry_file)
             manifest = ProofManifest(
                 module=module,
@@ -1195,6 +1241,7 @@ class LeckRunner:
                 backoff_steps=backoff_steps,
                 final_profile=(eff_j, eff_t),
                 replayed_modules=set(submission_modules) if submission_modules is not None else None,
+                module_leck_keys=module_leck_keys,
             )
 
         # Unreachable because ladder is always non-empty
@@ -1262,62 +1309,65 @@ class LeckRunner:
                     log_fn(f"[GOAL-ENV] ready: {msg}")
                 return True, msg
 
-            cmd: list[str] = [
-                self.leck_bin,
-                "goal",
-                "warm",
-                "--toolchain-dir",
-                str(tc_dir),
-                "--worker",
-                self.leck_worker_bin,
-                "--artifact-dir",
-                str(leck_store_dir),
-                "--goal-env-dir",
-                str(goal_env_dir),
-                "--baseline-module",
-                "Mathlib",
-                "--baseline-identity",
-                baseline_id,
-                "--json",
-            ]
-            for d in base_dirs:
-                cmd.extend(["--base-search-path", str(d)])
+            # Isolate `leck goal warm` artifact store in a disposable temp dir so running as root
+            # never leaves root-owned 0755/0600 files inside the shared `cache/leck` store.
+            with tempfile.TemporaryDirectory(prefix="leck-goal-warm-") as warm_artifact_dir:
+                cmd: list[str] = [
+                    self.leck_bin,
+                    "goal",
+                    "warm",
+                    "--toolchain-dir",
+                    str(tc_dir),
+                    "--worker",
+                    self.leck_worker_bin,
+                    "--artifact-dir",
+                    warm_artifact_dir,
+                    "--goal-env-dir",
+                    str(goal_env_dir),
+                    "--baseline-module",
+                    "Mathlib",
+                    "--baseline-identity",
+                    baseline_id,
+                    "--json",
+                ]
+                for d in base_dirs:
+                    cmd.extend(["--base-search-path", str(d)])
 
-            env = dict(os.environ)
-            env.pop("LEAN_PATH", None)
-            env["LECK_WORKER"] = self.leck_worker_bin
-            env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
-            lean_path_obj = _resolve_binary_path(self.lean_bin)
-            if lean_path_obj is not None:
-                lean_bin_dir = str(lean_path_obj.parent)
-                parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-                if lean_bin_dir not in parts_p:
-                    env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
+                env = dict(os.environ)
+                env.pop("LEAN_PATH", None)
+                env["LECK_WORKER"] = self.leck_worker_bin
+                env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
+                lean_path_obj = _resolve_binary_path(self.lean_bin)
+                if lean_path_obj is not None:
+                    lean_bin_dir = str(lean_path_obj.parent)
+                    parts_p = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+                    if lean_bin_dir not in parts_p:
+                        env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
 
-            t0 = time.monotonic()
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                )
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, timeout_s))
-            except TimeoutError:
+                t0 = time.monotonic()
                 try:
-                    proc.kill()  # type: ignore[possibly-undefined]
-                    await proc.wait()  # type: ignore[possibly-undefined]
-                except Exception:
-                    pass
-                msg = f"leck goal warm timed out after {timeout_s:.0f}s"
-                if log_fn:
-                    log_fn(f"[GOAL-ENV] {msg}")
-                return False, msg
-            except OSError as exc:
-                msg = f"leck goal warm spawn failed: {exc}"
-                if log_fn:
-                    log_fn(f"[GOAL-ENV] {msg}")
-                return False, msg
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=max(10.0, timeout_s))
+                except TimeoutError:
+                    try:
+                        proc.kill()  # type: ignore[possibly-undefined]
+                        await proc.wait()  # type: ignore[possibly-undefined]
+                    except Exception:
+                        pass
+                    msg = f"leck goal warm timed out after {timeout_s:.0f}s"
+                    if log_fn:
+                        log_fn(f"[GOAL-ENV] {msg}")
+                    return False, msg
+                except OSError as exc:
+                    msg = f"leck goal warm spawn failed: {exc}"
+                    if log_fn:
+                        log_fn(f"[GOAL-ENV] {msg}")
+                    return False, msg
 
             stdout = stdout_b.decode("utf-8", errors="replace")
             stderr = stderr_b.decode("utf-8", errors="replace")

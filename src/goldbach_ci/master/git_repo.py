@@ -572,6 +572,28 @@ class ProofRepoManager:
                         ["--literal-pathspecs", "add", f"--pathspec-from-file={pathspec}", "--pathspec-file-nul"],
                         cwd=work,
                     )
+                    staged_diff = await self._run_git_async(["diff", "--cached", "--name-only"], cwd=work)
+                    if not staged_diff.strip():
+                        # Exact byte-identical files are already present on `main` (e.g. a previous
+                        # Merge Train PR merged cleanly before a transient post-merge cleanup failure).
+                        # Treat as already archived instead of failing `git commit` into a false conflict.
+                        head_sha = (await self._run_git_async(["rev-parse", "HEAD"], cwd=work)).decode().strip()
+                        LOG.info(
+                            "Merge train job %s files already byte-identical on %s (%s); marking archived",
+                            job_id,
+                            branch,
+                            head_sha[:12],
+                        )
+                        results.append(
+                            {
+                                "job_id": job_id,
+                                "status": "archived",
+                                "commit_sha": head_sha,
+                                "pr_url": None,
+                                "pr_number": None,
+                            }
+                        )
+                        continue
 
                     submitter = (
                         SAFE_NAME_RE.sub("", str(job.get("submitter") or "contributor").strip())[:64] or "contributor"
@@ -691,9 +713,17 @@ class ProofRepoManager:
             )
             merge.raise_for_status()
             merged_sha = str(merge.json().get("sha") or "") or None
-            # Best-effort cleanup of merged branch
-            await client.delete(
-                f"https://api.github.com/repos/{self.cfg.repo}/git/refs/heads/{head_branch}",
-                headers=headers,
-            )
+            # Best-effort cleanup of merged branch (must never fail an already-merged PR!)
+            try:
+                await client.delete(
+                    f"https://api.github.com/repos/{self.cfg.repo}/git/refs/heads/{head_branch}",
+                    headers=headers,
+                )
+            except Exception as exc:
+                LOG.warning(
+                    "Best-effort cleanup of merged branch %s (PR #%d) failed: %s",
+                    head_branch,
+                    pr_num,
+                    exc,
+                )
             return pr_url, pr_num, merged_sha

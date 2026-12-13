@@ -774,6 +774,9 @@ class WorkerAgent:
             nonlocal observed_cpu_us
             observed_cpu_us = (observed_cpu_us or 0) + usage_us
 
+        local_artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
+        result_submitted = False
+
         try:
             prof_part = f", compile_profile={lease.compile_profile}" if lease.compile_profile else ""
             lim = lease.resource_limits
@@ -846,6 +849,11 @@ class WorkerAgent:
                     await asyncio.sleep(delay)
             assert res is not None
             result_resp = JobResultResponse.model_validate(res.json())
+            result_submitted = True
+            # Clear active job state as soon as Master accepts the verdict so heartbeats stop
+            # reporting this job as active during long post-verdict OSS uploads (keep
+            # `_current_job_dir` set until `finally:` so orphan reaper never removes `job_tmp`).
+            self._current_job = None
 
             granted_pairs = {(g.cache_key, g.kind) for g in result_resp.upload_grants}
             for art in result_req.new_artifacts:
@@ -855,6 +863,11 @@ class WorkerAgent:
 
             if result_resp.upload_grants:
                 artifact_modules = {(a.cache_key, a.kind): a.module for a in result_req.new_artifacts}
+                artifact_digests = {
+                    (a.cache_key, a.kind): (a.sha256, a.size_bytes)
+                    for a in result_req.new_artifacts
+                    if a.sha256
+                }
                 try:
                     await self._upload_cache_grants(
                         job_id,
@@ -862,6 +875,7 @@ class WorkerAgent:
                         result_resp.upload_grants,
                         local_artifact_paths,
                         artifact_modules,
+                        artifact_digests,
                     )
                 except Exception:
                     LOG.warning(
@@ -894,6 +908,9 @@ class WorkerAgent:
             except Exception:
                 pass
         finally:
+            if not result_submitted and local_artifact_paths:
+                for ckey, kind in local_artifact_paths:
+                    self.cache.unpin_pending_upload(ckey, kind)
             log_stop.set()
             if not log_flusher.done():
                 log_flusher.cancel()
@@ -1038,6 +1055,8 @@ class WorkerAgent:
             is_statement=False,
             precomputed_olean_digests=precomputed_olean_digests,
             ext_cache_keys_out=ext_cache_keys,
+            limits_fn=current_limits,
+            job_deadline_fn=current_job_deadline,
         )
         if dep_err is not None:
             return dep_err, artifact_paths
@@ -1328,13 +1347,15 @@ class WorkerAgent:
                     )
                 leck_upload_dir = job_tmp / "_leck_upload"
                 leck_upload_dir.mkdir(parents=True, exist_ok=True)
+                exact_leck_keys = leck_out.module_leck_keys or {}
+                fallback_leck_mods = {mod for mod, _ in leck_targets if mod not in exact_leck_keys}
                 leck_record_index = (
                     index_leck_records(
                         leck_store,
-                        {mod for mod, _ in leck_targets},
+                        fallback_leck_mods,
                         min_mtime=replay_wall_t0 - 5.0,
                     )
-                    if leck_targets
+                    if fallback_leck_mods
                     else {}
                 )
 
@@ -1354,6 +1375,7 @@ class WorkerAgent:
                         compresslevel=1,
                         out_manifest=manifest,
                         record_index=leck_record_index,
+                        record_key=exact_leck_keys.get(mod),
                     )
                     if size is None:
                         return None
@@ -1422,6 +1444,8 @@ class WorkerAgent:
         is_statement: bool = False,
         precomputed_olean_digests: dict[str, OleanPartDigest] | None = None,
         ext_cache_keys_out: dict[str, str] | None = None,
+        limits_fn: Callable[[], ResourceLimits] | None = None,
+        job_deadline_fn: Callable[[], float] | None = None,
     ) -> JobResultRequest | None:
         """Fetch cached official community `.olean`s or cold-compile missing ones from pinned sources.
 
@@ -1434,7 +1458,10 @@ class WorkerAgent:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
             return None
 
-        limits = lease.resource_limits
+        def active_limits() -> ResourceLimits:
+            return limits_fn() if limits_fn is not None else lease.resource_limits
+
+        limits = active_limits()
         total_deps = len(lease.external_dag)
         init_fetch_detail = f"检查题面依赖 · 共 {total_deps} 个外部依赖" if is_statement else ""
         await self._report_phase(lease, JobPhase.FETCHING_CACHE, init_fetch_detail)
@@ -1556,6 +1583,15 @@ class WorkerAgent:
                     async def _fetch_grant(grant: Any) -> None:
                         if cancel_event.is_set():
                             return
+                        if grant.kind == ArtifactKind.LECK_RECORD:
+                            if is_statement:
+                                return
+                            leck_ok, leck_saved = await asyncio.to_thread(
+                                self.cache.check_leck_bundle_installed, grant.cache_key
+                            )
+                            if leck_ok:
+                                self._oss_traffic.record_local_saved(ArtifactKind.LECK_RECORD.value, leck_saved, 1)
+                                return
                         async with dl_sem:
                             if cancel_event.is_set():
                                 return
@@ -1747,22 +1783,32 @@ class WorkerAgent:
             self._set_stage(JobPhase.COMPILING_DEPS.value, _format_dep_progress())
 
         await self._report_phase(lease, JobPhase.COMPILING_DEPS, _format_dep_progress())
-        dep_budget = stage_budget(limits.dep_compile_timeout_s)
+        cur_lim = active_limits()
+        dep_budget = stage_budget(cur_lim.dep_compile_timeout_s)
         if dep_budget <= 0:
             metrics.failure_phase = JobPhase.COMPILING_DEPS.value
             return JobResultRequest(
                 lease_token=lease.lease_token,
                 verdict=Verdict.ERROR,
                 error_code="job_timeout",
-                diagnostic=f"overall job_timeout_s={limits.effective_job_timeout_s()}s exhausted before compiling_deps",
+                diagnostic=f"overall job_timeout_s={cur_lim.effective_job_timeout_s()}s exhausted before compiling_deps",
                 metrics=metrics,
             )
+        t_dep_start = time.monotonic()
+
+        def dep_deadline() -> float:
+            lim_now = active_limits()
+            d = t_dep_start + lim_now.dep_compile_timeout_s
+            if job_deadline_fn is not None:
+                return min(d, job_deadline_fn())
+            return d
+
         dep_res = await self.compiler.compile_dag(
             dag=lease.external_dag,
             src_root=src_root,
             out_root=out_root,
             base_olean_dirs=base_olean_dirs,
-            limits=limits,
+            limits=cur_lim,
             log_fn=log_line,
             progress_fn=_on_dep_progress,
             profile_fn=_on_dep_profile,
@@ -1770,6 +1816,7 @@ class WorkerAgent:
             skip_modules=cached_ext_modules,
             is_dependency_phase=True,
             timeout_s=dep_budget,
+            deadline_fn=dep_deadline,
         )
         metrics.dep_compile_ms = dep_res.total_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
@@ -1842,10 +1889,16 @@ class WorkerAgent:
         artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
         new_artifacts: list[ArtifactDescriptor] = []
         limits = lease.resource_limits
-        job_deadline = time.monotonic() + limits.effective_job_timeout_s()
+        t_job_start = time.monotonic()
+
+        def current_limits() -> ResourceLimits:
+            return self._current_job_limits or limits
+
+        def current_job_deadline() -> float:
+            return t_job_start + current_limits().effective_job_timeout_s()
 
         def stage_budget(stage_limit_s: int) -> float:
-            return max(0.0, min(float(stage_limit_s), job_deadline - time.monotonic()))
+            return max(0.0, min(float(stage_limit_s), current_job_deadline() - time.monotonic()))
 
         src_root = job_tmp / "src"
         out_root = job_tmp / "out"
@@ -1872,6 +1925,8 @@ class WorkerAgent:
             cancel_event=cancel_event,
             stage_budget=stage_budget,
             is_statement=True,
+            limits_fn=current_limits,
+            job_deadline_fn=current_job_deadline,
         )
         if dep_err is not None:
             return dep_err, artifact_paths
@@ -2322,9 +2377,11 @@ class WorkerAgent:
         grants: list[Any],
         artifact_paths: dict[tuple[str, ArtifactKind], Path],
         artifact_modules: dict[tuple[str, ArtifactKind], str] | None = None,
+        artifact_digests: dict[tuple[str, ArtifactKind], tuple[str, int]] | None = None,
     ) -> None:
         uploaded: list[UploadedItem] = []
         mod_map = artifact_modules or {}
+        digest_map = artifact_digests or {}
 
         async def _stream_file(p: Path):
             def _read_next(fh: Any) -> bytes:
@@ -2352,7 +2409,11 @@ class WorkerAgent:
                 return None
             async with sem:
                 size_bytes = path.stat().st_size
-                sha_hex = await asyncio.to_thread(sha256_file, path)
+                known = digest_map.get((g.cache_key, g.kind))
+                if known is not None and known[0] and known[1] == size_bytes:
+                    sha_hex = known[0]
+                else:
+                    sha_hex = await asyncio.to_thread(sha256_file, path)
                 headers = {**g.headers, "Content-Length": str(size_bytes)}
                 rel = self._master_relative_storage_path(g.url)
                 last_err: str = ""

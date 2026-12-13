@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -246,6 +247,8 @@ class DagCompiler:
         backoff_steps = 0
         stepup_steps = 0
         final_profile: tuple[int, int] = ladder[0]
+        oom_counts_by_j: dict[int, int] = {}
+        clean_since_oom = 0
 
         error_code: str | None = None
         diagnostic = ""
@@ -285,6 +288,21 @@ class DagCompiler:
             oom_trigger: tuple[str, float, float, float, str, int] | None = None
             requeue_mods: list[str] = []
             step_up_pending = False
+            recent_peaks_mb: deque[float] = deque(maxlen=max(1, eff_j))
+
+            def _can_step_up() -> bool:
+                if rung_idx <= 0:
+                    return False
+                target_j = max(1, min(ladder[rung_idx - 1][0], max(1, total - done_count)))
+                prior_ooms = sum(cnt for j, cnt in oom_counts_by_j.items() if j <= target_j)
+                required_clean = 1 if prior_ooms <= 1 else min(16, 2**prior_ooms)
+                if clean_since_oom < required_clean:
+                    return False
+                if recent_peaks_mb:
+                    est_next_mb = max(recent_peaks_mb) * target_j
+                    if est_next_mb >= 0.75 * shared_mem_mb:
+                        return False
+                return True
 
             async def build_one(
                 mod: str,
@@ -470,7 +488,9 @@ class DagCompiler:
                                 in_degree[nxt] -= 1
                                 if in_degree[nxt] == 0:
                                     ready.append(nxt)
-                            if rung_idx > 0:
+                            clean_since_oom += 1
+                            recent_peaks_mb.append(cm.peak_mem_mb)
+                            if _can_step_up():
                                 step_up_pending = True
                         elif err_code in ("oom_killed", "dep_compile_oom"):
                             requeue_mods.append(mod)
@@ -538,6 +558,8 @@ class DagCompiler:
                 # Re-queue all OOM'd and aborted modules deterministically
                 ready = sorted(set(ready) | {m for m in requeue_mods if m not in compiled})
                 oom_mod, oom_peak, oom_ram, oom_swap, oom_diag, oom_actual_j = oom_trigger
+                oom_counts_by_j[oom_actual_j] = oom_counts_by_j.get(oom_actual_j, 0) + 1
+                clean_since_oom = 0
                 new_remaining = total - done_count
                 if new_remaining <= 0:
                     break

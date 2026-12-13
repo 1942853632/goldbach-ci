@@ -90,6 +90,11 @@ def hash_olean_parts(
     for idx, part in enumerate(parts):
         if lock_readonly_posix and os.name == "posix":
             try:
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    os.chown(part, 0, 0)
+            except OSError:
+                pass
+            try:
                 os.chmod(part, 0o444)
             except OSError:
                 pass
