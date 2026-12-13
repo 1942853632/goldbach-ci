@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -745,60 +746,82 @@ class LeckRunner:
         base_env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
         base_env["TMPDIR"] = str(work_dir)
 
-        # Build controller-owned prepared manifest so Leck never invokes `lake`
+        # Build controller-owned prepared manifest so Leck never invokes `lake`.
+        # Offload all `.olean` SHA-256 hashing & manifest serialization to worker threads
+        # so multi-GiB proof bundles (e.g. 800-900 MiB Cut .oleans) never block the
+        # asyncio event loop and starve worker heartbeats / lease renewals.
         mod_names = list(dict.fromkeys([*(compiled_modules or []), module]))
-        prepared_modules = []
-        for mod_name in mod_names:
-            rel = relpath_from_module(mod_name).removeprefix("lean/")
-            olean = (out_root / rel).with_suffix(".olean")
-            if not olean.is_file():
-                continue
-            parts = [olean]
-            priv = Path(str(olean) + ".private")
-            srv = Path(str(olean) + ".server")
-            if priv.is_file() and srv.is_file():
-                parts.extend([srv, priv])
-            prepared_modules.append(
-                {
+
+        def _prepare_manifest_sync() -> tuple[list[str], bool, int]:
+            hash_items: list[tuple[str, Path, list[Path]]] = []
+            for mod_name in mod_names:
+                rel = relpath_from_module(mod_name).removeprefix("lean/")
+                olean = (out_root / rel).with_suffix(".olean")
+                if not olean.is_file():
+                    continue
+                parts = [olean]
+                priv = Path(str(olean) + ".private")
+                srv = Path(str(olean) + ".server")
+                if priv.is_file() and srv.is_file():
+                    parts.extend([srv, priv])
+                hash_items.append((mod_name, olean, parts))
+
+            def _hash_one(item: tuple[str, Path, list[Path]]) -> dict[str, object]:
+                mod_name, olean, parts = item
+                return {
                     "name": mod_name,
                     "path": str(olean),
                     "sha256": [sha256_file(p) for p in parts],
                 }
-            )
 
-        if not uses_grh and goal_imports:
-            uses_grh = any(is_grh_import(imp) for imp in goal_imports)
-        if not uses_grh and entry_file.is_file():
-            try:
-                uses_grh = any(is_grh_import(imp) for imp in parse_imports_fast(entry_file.read_text(encoding="utf-8")))
-            except OSError:
-                pass
+            if len(hash_items) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(hash_items))) as pool:
+                    prepared_modules = list(pool.map(_hash_one, hash_items))
+            else:
+                prepared_modules = [_hash_one(it) for it in hash_items]
 
-        baseline_mods: list[str] = []
-        if any((d / "Mathlib.olean").is_file() for d in base_dirs):
-            baseline_mods.append("Mathlib")
-        if any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
-            baseline_mods.append("ResearchSupport.Defs")
-        if uses_grh:
-            if any((d / "Main.olean").is_file() for d in base_dirs):
-                baseline_mods.append("Main")
-            if any((d / "Statements.olean").is_file() for d in base_dirs):
-                baseline_mods.append("Statements")
+            eff_uses_grh = uses_grh
+            if not eff_uses_grh and goal_imports:
+                eff_uses_grh = any(is_grh_import(imp) for imp in goal_imports)
+            if not eff_uses_grh and entry_file.is_file():
+                try:
+                    eff_uses_grh = any(
+                        is_grh_import(imp) for imp in parse_imports_fast(entry_file.read_text(encoding="utf-8"))
+                    )
+                except OSError:
+                    pass
 
-        prepared_manifest: dict = {
-            "targets": [module],
-            "modules": prepared_modules,
-        }
-        if baseline_mods and base_dirs:
-            prepared_manifest["baseline"] = {
-                "modules": baseline_mods,
-                "identity": compute_baseline_identity(base_dir, base_dirs, baseline_mods),
-                "search_path": [str(d) for d in base_dirs],
+            b_mods: list[str] = []
+            if any((d / "Mathlib.olean").is_file() for d in base_dirs):
+                b_mods.append("Mathlib")
+            if any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
+                b_mods.append("ResearchSupport.Defs")
+            if eff_uses_grh:
+                if any((d / "Main.olean").is_file() for d in base_dirs):
+                    b_mods.append("Main")
+                if any((d / "Statements.olean").is_file() for d in base_dirs):
+                    b_mods.append("Statements")
+
+            prepared_manifest: dict = {
+                "targets": [module],
+                "modules": prepared_modules,
             }
+            if b_mods and base_dirs:
+                prepared_manifest["baseline"] = {
+                    "modules": b_mods,
+                    "identity": compute_baseline_identity(base_dir, base_dirs, b_mods),
+                    "search_path": [str(d) for d in base_dirs],
+                }
 
+            prepared_file_local = work_dir / "prepared.json"
+            prepared_file_local.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
+            _ensure_leck_store_dirs(leck_store_dir)
+            return b_mods, eff_uses_grh, len(prepared_modules)
+
+        if stage_fn is not None and len(mod_names) > 1:
+            stage_fn(f"hashing {len(mod_names)} modules for leck")
+        baseline_mods, uses_grh, prepared_mod_count = await asyncio.to_thread(_prepare_manifest_sync)
         prepared_file = work_dir / "prepared.json"
-        prepared_file.write_text(json.dumps(prepared_manifest, indent=2), encoding="utf-8")
-        _ensure_leck_store_dirs(leck_store_dir)
 
         max_peak_mem_mb = 0.0
         frozen_goal_id: str | None = None
@@ -835,7 +858,7 @@ class LeckRunner:
             frozen_goal_id = goal_out.goal_id
 
         effective_mod_count = (
-            submission_module_count if submission_module_count is not None else max(1, len(prepared_modules))
+            submission_module_count if submission_module_count is not None else max(1, prepared_mod_count)
         )
         ladder = build_leck_ladder(
             module_count=effective_mod_count,
@@ -1059,13 +1082,14 @@ class LeckRunner:
                 for m in (report.get("rests_on") or [])
                 if isinstance(m, dict) and m.get("module")
             ]
+            entry_sha = await asyncio.to_thread(sha256_file, entry_file)
             manifest = ProofManifest(
                 module=module,
                 theorem=module,
                 axioms=axioms,
                 rests_on=rests_on,
                 defs=[],
-                entry_sha256=sha256_file(entry_file),
+                entry_sha256=entry_sha,
                 files_sha256=files_sha256,
             )
             log_fn(

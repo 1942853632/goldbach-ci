@@ -896,7 +896,7 @@ class WorkerAgent:
             self._current_job_log_fn = None
             self._current_cancel = None
             self._current_log_file = None
-            shutil.rmtree(job_tmp, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, job_tmp, True)
             try:
                 await asyncio.to_thread(self.cache.prune_lru)
             except Exception:

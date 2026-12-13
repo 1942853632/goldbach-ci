@@ -293,6 +293,88 @@ def test_index_leck_records_min_mtime_fast_path_and_fallback(tmp_path: Path) -> 
     assert sorted(manifest) == sorted([f"objects/{older_v2_sha}", f"records/{older_v2_key}.leck"])
 
 
+async def test_verify_submission_prepared_hashing_does_not_block_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """Hashing multi-GiB .olean files for prepared.json must run off the asyncio loop so heartbeats stay alive."""
+    import asyncio
+    import time
+
+    from goldbach_ci.shared.protocol import ResourceLimits
+    from goldbach_ci.worker import leck_runner as lr_mod
+    from goldbach_ci.worker.leck_runner import LeckRunner
+    from goldbach_ci.worker.sandbox import ExecResult, SandboxRunner
+
+    work_dir = tmp_path / "work"
+    out_root = tmp_path / "out"
+    base_dir = tmp_path / "base"
+    leck_store = tmp_path / "leck"
+    work_dir.mkdir()
+    (out_root / "Conjectures" / "Big").mkdir(parents=True)
+    (base_dir / "lean" / ".lake" / "build" / "lib" / "lean").mkdir(parents=True)
+
+    mods = [f"Conjectures.Big.M{i}" for i in range(4)]
+    for m in mods:
+        p = out_root / "Conjectures" / "Big" / f"{m.rsplit('.', 1)[1]}.olean"
+        p.write_bytes(b"olean-data-" + m.encode())
+    entry = work_dir / "M0.lean"
+    entry.write_text("import Mathlib\n", encoding="utf-8")
+
+    orig_sha = lr_mod.sha256_file
+
+    def _slow_sha(path: Path) -> str:
+        time.sleep(0.15)
+        return orig_sha(path)
+
+    monkeypatch.setattr(lr_mod, "sha256_file", _slow_sha)
+
+    class _FakeSandbox(SandboxRunner):
+        async def run(self, *args, **kwargs):
+            return ExecResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {"matches_goal": True, "module_outcome": "verified", "axioms": ["propext"], "rests_on": []}
+                ),
+                stderr="",
+                wall_s=0.01,
+                peak_mem_mb=10.0,
+            )
+
+    runner = LeckRunner(sandbox=_FakeSandbox(mode="local"), leck_bin="leck", leck_worker_bin="leck-worker", lean_bin="lean")
+
+    ticks = 0
+    stop = False
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop:
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        out = await runner.verify_submission(
+            kind="verify_proof",
+            module=mods[0],
+            entry_file=entry,
+            statement_text="True",
+            work_dir=work_dir,
+            out_root=out_root,
+            base_dir=base_dir,
+            leck_store_dir=leck_store,
+            files_sha256={},
+            limits=ResourceLimits(cpus=4, memory_mb=8192, compile_timeout_s=60, replay_timeout_s=60),
+            log_fn=lambda _msg: None,
+            compiled_modules=mods,
+        )
+    finally:
+        stop = True
+        await hb_task
+
+    assert out.verdict.value == "accepted"
+    assert ticks >= 4, f"event loop was blocked during prepared.json hashing (ticks={ticks})"
+    prepared = json.loads((work_dir / "prepared.json").read_text(encoding="utf-8"))
+    assert [m["name"] for m in prepared["modules"]] == mods
+
+
 async def test_worker_local_leck_hit_unpacks_once_then_skips(tmp_path: Path, monkeypatch) -> None:
     """Repeated local hits on `.leck.tar.gz` must NOT re-extract on subsequent jobs."""
     from goldbach_ci.shared.config import WorkerConfig
