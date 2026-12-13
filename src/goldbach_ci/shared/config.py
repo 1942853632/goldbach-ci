@@ -97,6 +97,7 @@ class StandardFastLaneConfig(BaseModel):
     max_files: int = Field(default=8, ge=1)
     max_source_bytes: int = Field(default=512 * 1024, ge=1024)
     max_external_deps: int = Field(default=16, ge=0)
+    allow_grh: bool = False
     exclude_submitters: list[str] = Field(default_factory=lambda: ["goldbach-assembly"])
     allow_compile_profile: bool = False
     allow_timeout_boost: bool = False

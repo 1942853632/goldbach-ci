@@ -235,9 +235,9 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         fl_available = fl.enabled and fl.tier in cfg.tiers and master_store.has_online_worker(fl.tier)
         effective_tier = parsed.tier
         if parsed.kind == "check_statement":
-            if uses_grh and cfg.grh_tier in cfg.tiers:
+            if uses_grh and not (fl_available and fl.allow_grh) and cfg.grh_tier in cfg.tiers:
                 effective_tier = cfg.grh_tier
-            elif has_community_deps:
+            elif has_community_deps or uses_grh:
                 if fl_available:
                     effective_tier = fl.tier
                 elif cfg.route_all_to_grh and cfg.grh_tier in cfg.tiers:
@@ -261,7 +261,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         elif (
             parsed.kind in ("verify_proof", "refute")
             and fl_available
-            and not uses_grh
+            and (fl.allow_grh or not uses_grh)
             and file_count <= fl.max_files
             and total_source_bytes <= fl.max_source_bytes
             and len(external_dag) <= fl.max_external_deps

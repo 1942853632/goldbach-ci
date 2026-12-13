@@ -377,3 +377,52 @@ async def test_standard_fast_lane_disabled_preserves_route_all_to_grh(tmp_path: 
         )
         assert r.status_code == 202, r.text
         assert r.json()["tier"] == "grh"
+
+
+
+@pytest.mark.asyncio
+async def test_standard_fast_lane_allow_grh_routes_small_grh_jobs_to_standard(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, route_all_to_grh=True, enabled=True)
+    cfg.standard_fast_lane.allow_grh = True
+    cfg.standard_fast_lane.max_external_deps = 300
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web_h = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        reg_coro, _ = _register_worker(client, cfg, "std-1", "standard")
+        assert (await reg_coro).status_code == 200
+
+        # Small 1-file GRH proof -> routed to standard fast-lane when allow_grh=True
+        r = await _submit_proof(
+            client,
+            web_h,
+            "j-grh-small-fl",
+            {"lean/Conjectures/Goldbach/GrhSmallFl.lean": "import Main\ntheorem t : 1 + 1 = 2 := rfl\n"},
+            entry="lean/Conjectures/Goldbach/GrhSmallFl.lean",
+            mod="Conjectures.Goldbach.GrhSmallFl",
+        )
+        assert r.status_code == 202, r.text
+        assert r.json()["tier"] == "standard"
+
+        # Large 9-file GRH proof (> max_files=8) -> still stays on grh!
+        nine_files = {
+            f"lean/Conjectures/Goldbach/GrhNine/Sub{i}.lean": "import Main\ndef x := 1\n"
+            for i in range(8)
+        }
+        nine_files["lean/Conjectures/Goldbach/GrhNine.lean"] = (
+            "import Main\n"
+            + "".join(f"import Conjectures.Goldbach.GrhNine.Sub{i}\n" for i in range(8))
+            + "theorem t : 1 + 1 = 2 := rfl\n"
+        )
+        r2 = await _submit_proof(
+            client,
+            web_h,
+            "j-grh-big-stays",
+            nine_files,
+            entry="lean/Conjectures/Goldbach/GrhNine.lean",
+            mod="Conjectures.Goldbach.GrhNine",
+        )
+        assert r2.status_code == 202, r2.text
+        assert r2.json()["tier"] == "grh"
