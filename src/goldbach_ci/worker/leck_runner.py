@@ -93,6 +93,8 @@ class _LeckProgressTracker:
         log_fn: Callable[[str], None],
         stage_fn: Callable[[str], None] | None,
         sandbox: SandboxRunner,
+        submission_modules: set[str] | None = None,
+        verified_sub_modules: set[str] | None = None,
     ) -> None:
         self.eff_j = eff_j
         self.eff_t = eff_t
@@ -100,6 +102,8 @@ class _LeckProgressTracker:
         self.log_fn = log_fn
         self.stage_fn = stage_fn
         self.sandbox = sandbox
+        self.submission_modules = submission_modules
+        self.verified_sub_modules = verified_sub_modules
         self.reused_count = 0
         self.reused_flushed = False
         self.replayed_done = 0
@@ -139,10 +143,23 @@ class _LeckProgressTracker:
         state = str(ev.get("state") or "")
         if state == "reused":
             self.reused_count += 1
+            if (
+                self.submission_modules is not None
+                and self.verified_sub_modules is not None
+                and mod in self.submission_modules
+            ):
+                self.verified_sub_modules.add(mod)
             return
 
         self._flush_reused()
         self.replayed_done += 1
+        if (
+            state == "replayed"
+            and self.submission_modules is not None
+            and self.verified_sub_modules is not None
+            and mod in self.submission_modules
+        ):
+            self.verified_sub_modules.add(mod)
         disp_total = max(self.expected_replay_total, self.replayed_done)
         dur_ms = int(ev.get("duration_ms") or 0)
         wall_s = dur_ms / 1000.0
@@ -661,9 +678,12 @@ class LeckOutcome:
     manifest: ProofManifest | None = None
     replay_ms: int = 0
     peak_mem_mb: float = 0.0
+    peak_ram_mb: float = 0.0
+    peak_swap_mb: float = 0.0
     backoff_steps: int = 0
     final_profile: tuple[int, int] = (1, 1)
     goal_id: str | None = None
+    replayed_modules: set[str] | None = None
 
 
 class LeckRunner:
@@ -715,6 +735,7 @@ class LeckRunner:
         compile_peak_mem_mb: float = 0.0,
         compile_backoff_steps: int = 0,
         submission_module_count: int | None = None,
+        submission_modules: set[str] | None = None,
         stage_fn: Callable[[str], None] | None = None,
     ) -> LeckOutcome:
         t0 = time.monotonic()
@@ -824,6 +845,8 @@ class LeckRunner:
         prepared_file = work_dir / "prepared.json"
 
         max_peak_mem_mb = 0.0
+        max_peak_ram_mb = 0.0
+        max_peak_swap_mb = 0.0
         frozen_goal_id: str | None = None
         needs_goal_id = any((not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports)
         if needs_goal_id:
@@ -845,6 +868,8 @@ class LeckRunner:
                 stage_fn=stage_fn,
             )
             max_peak_mem_mb = max(max_peak_mem_mb, goal_out.peak_mem_mb)
+            max_peak_ram_mb = max(max_peak_ram_mb, goal_out.peak_ram_mb)
+            max_peak_swap_mb = max(max_peak_swap_mb, goal_out.peak_swap_mb)
             if goal_out.verdict != Verdict.ACCEPTED or not goal_out.goal_id:
                 err_code = "goal_error" if goal_out.error_code == "statement_type_error" else (goal_out.error_code or "goal_error")
                 diag = goal_out.diagnostic or "failed to freeze expected goal with statement_imports"
@@ -854,11 +879,15 @@ class LeckRunner:
                     diag,
                     replay_ms=int((time.monotonic() - t0) * 1000),
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                 )
             frozen_goal_id = goal_out.goal_id
 
         effective_mod_count = (
-            submission_module_count if submission_module_count is not None else max(1, prepared_mod_count)
+            submission_module_count
+            if submission_module_count is not None
+            else (len(submission_modules) if submission_modules is not None else max(1, prepared_mod_count))
         )
         ladder = build_leck_ladder(
             module_count=effective_mod_count,
@@ -870,6 +899,8 @@ class LeckRunner:
         )
 
         backoff_steps = 0
+        use_progress = supports_leck_progress_jsonl(self.leck_bin)
+        verified_sub_modules: set[str] | None = set() if (use_progress and submission_modules is not None) else None
 
         for rung_idx, (eff_j, eff_t) in enumerate(ladder):
             remaining_s = current_deadline() - time.monotonic()
@@ -883,8 +914,11 @@ class LeckRunner:
                     f"leck kernel replay timed out (budget={cur_budget:.0f}s)",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             env = dict(base_env)
@@ -899,7 +933,6 @@ class LeckRunner:
                 stage_fn(stage_label)
 
             goal_args = ["--goal-id", frozen_goal_id] if frozen_goal_id else ["--expect", str(expect_file)]
-            use_progress = supports_leck_progress_jsonl(self.leck_bin)
             cmd = [
                 self.leck_bin,
                 "match",
@@ -925,6 +958,8 @@ class LeckRunner:
                 log_fn=log_fn,
                 stage_fn=stage_fn,
                 sandbox=self.sandbox,
+                submission_modules=submission_modules,
+                verified_sub_modules=verified_sub_modules,
             )
 
             goal_log = f"--goal-id {frozen_goal_id[:16]}" if frozen_goal_id else "--expect expected_statement.txt"
@@ -947,6 +982,8 @@ class LeckRunner:
                 run_kwargs["deadline_fn"] = current_deadline
             res = await self.sandbox.run(cmd, **run_kwargs)
             max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
+            max_peak_ram_mb = max(max_peak_ram_mb, res.peak_ram_mb)
+            max_peak_swap_mb = max(max_peak_swap_mb, res.peak_swap_mb)
             replay_ms = int((time.monotonic() - t0) * 1000)
 
             if res.cancelled:
@@ -956,8 +993,11 @@ class LeckRunner:
                     "cancelled by master",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
             if res.timed_out:
                 cur_budget = max(effective_timeout, current_deadline() - t0)
@@ -974,8 +1014,11 @@ class LeckRunner:
                     f"leck kernel replay timed out (budget={cur_budget:.0f}s){inflight_part}",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             report = _parse_json_tail(res.stdout)
@@ -1004,8 +1047,11 @@ class LeckRunner:
                     f"leck kernel replay exceeded memory limit{inflight_part}",
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             if report is None:
@@ -1032,8 +1078,11 @@ class LeckRunner:
                     diag,
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
@@ -1060,8 +1109,11 @@ class LeckRunner:
                     diag,
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             if forbidden_axioms:
@@ -1073,8 +1125,11 @@ class LeckRunner:
                     diag,
                     replay_ms=replay_ms,
                     peak_mem_mb=max_peak_mem_mb,
+                    peak_ram_mb=max_peak_ram_mb,
+                    peak_swap_mb=max_peak_swap_mb,
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
+                    replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
             rests_on = [
@@ -1101,8 +1156,11 @@ class LeckRunner:
                 manifest=manifest,
                 replay_ms=replay_ms,
                 peak_mem_mb=max_peak_mem_mb,
+                peak_ram_mb=max_peak_ram_mb,
+                peak_swap_mb=max_peak_swap_mb,
                 backoff_steps=backoff_steps,
                 final_profile=(eff_j, eff_t),
+                replayed_modules=set(submission_modules) if submission_modules is not None else None,
             )
 
         # Unreachable because ladder is always non-empty

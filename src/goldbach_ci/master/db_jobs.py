@@ -577,7 +577,7 @@ class JobsMixin:
                     if prev_size > 0:
                         banner = (
                             f"\n=== Retry attempt {new_attempt} leased by {worker_id} at {now_iso} ===\n"
-                        ).encode("utf-8")
+                        ).encode()
                         with log_file.open("ab") as fh:
                             fh.write(banner)
                         log_attempt_base_bytes = prev_size + len(banner)
@@ -843,9 +843,24 @@ class JobsMixin:
                 INSERT OR REPLACE INTO job_metrics (
                     job_id, attempt, worker_id, tier, verdict,
                     queue_wait_ms, guard_ms, cache_fetch_ms, dep_compile_ms, compile_ms, leck_replay_ms,
-                    total_ms, file_count, olean_total_mb, peak_mem_mb,
-                    cache_hits, cache_misses, dep_rebuilt_count, observed_sandbox_cpu_usec, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_ms, file_count, olean_total_mb, peak_mem_mb, peak_ram_mb, peak_swap_mb,
+                    cache_hits, cache_misses, dep_rebuilt_count, observed_sandbox_cpu_usec,
+                    compile_modules_total, compile_modules_done, compile_bytes_total, compile_bytes_done,
+                    compile_completion_ratio, compile_backoff_steps, compile_final_profile,
+                    replay_modules_total, replay_modules_done, replay_bytes_total, replay_bytes_done,
+                    replay_completion_ratio, replay_backoff_steps, replay_final_profile,
+                    failure_phase, recorded_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?
+                )
                 """,
                 (
                     job_id,
@@ -863,10 +878,27 @@ class JobsMixin:
                     metrics.file_count or int(row["file_count"]),
                     metrics.olean_total_mb,
                     metrics.peak_mem_mb,
+                    metrics.peak_ram_mb,
+                    metrics.peak_swap_mb,
                     metrics.cache_hits,
                     metrics.cache_misses,
                     metrics.dep_rebuilt_count,
                     metrics.observed_sandbox_cpu_usec,
+                    metrics.compile_modules_total,
+                    metrics.compile_modules_done,
+                    metrics.compile_bytes_total,
+                    metrics.compile_bytes_done,
+                    metrics.compile_completion_ratio,
+                    metrics.compile_backoff_steps,
+                    metrics.compile_final_profile,
+                    metrics.replay_modules_total,
+                    metrics.replay_modules_done,
+                    metrics.replay_bytes_total,
+                    metrics.replay_bytes_done,
+                    metrics.replay_completion_ratio,
+                    metrics.replay_backoff_steps,
+                    metrics.replay_final_profile,
+                    metrics.failure_phase,
                     now_iso,
                 ),
             )
@@ -1067,10 +1099,27 @@ class JobsMixin:
                 file_count=int(mrow["file_count"]),
                 olean_total_mb=float(mrow["olean_total_mb"]),
                 peak_mem_mb=float(mrow["peak_mem_mb"]),
+                peak_ram_mb=mrow["peak_ram_mb"],
+                peak_swap_mb=mrow["peak_swap_mb"],
                 cache_hits=int(mrow["cache_hits"]),
                 cache_misses=int(mrow["cache_misses"]),
                 dep_rebuilt_count=int(mrow["dep_rebuilt_count"]),
                 observed_sandbox_cpu_usec=mrow["observed_sandbox_cpu_usec"],
+                compile_modules_total=mrow["compile_modules_total"],
+                compile_modules_done=mrow["compile_modules_done"],
+                compile_bytes_total=mrow["compile_bytes_total"],
+                compile_bytes_done=mrow["compile_bytes_done"],
+                compile_completion_ratio=mrow["compile_completion_ratio"],
+                compile_backoff_steps=mrow["compile_backoff_steps"],
+                compile_final_profile=mrow["compile_final_profile"],
+                replay_modules_total=mrow["replay_modules_total"],
+                replay_modules_done=mrow["replay_modules_done"],
+                replay_bytes_total=mrow["replay_bytes_total"],
+                replay_bytes_done=mrow["replay_bytes_done"],
+                replay_completion_ratio=mrow["replay_completion_ratio"],
+                replay_backoff_steps=mrow["replay_backoff_steps"],
+                replay_final_profile=mrow["replay_final_profile"],
+                failure_phase=mrow["failure_phase"],
             )
             if mrow
             else None

@@ -80,6 +80,8 @@ class DagCompileResult:
     compiled: dict[str, CompiledModule] = field(default_factory=dict)
     total_ms: int = 0
     peak_mem_mb: float = 0.0
+    peak_ram_mb: float = 0.0
+    peak_swap_mb: float = 0.0
     error_code: str | None = None
     diagnostic: str = ""
     backoff_steps: int = 0
@@ -219,6 +221,8 @@ class DagCompiler:
         done_count = 0
         compiled: dict[str, CompiledModule] = {}
         peak_mem_mb = 0.0
+        peak_ram_mb = 0.0
+        peak_swap_mb = 0.0
 
         lean_path_parts = [str(out_root), *(str(d) for d in base_olean_dirs if d.exists())]
         base_env = dict(os.environ)
@@ -432,6 +436,10 @@ class DagCompiler:
                         mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots = task.result()
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
+                        if task_ram > peak_ram_mb:
+                            peak_ram_mb = task_ram
+                        if task_swap > peak_swap_mb:
+                            peak_swap_mb = task_swap
                         if err_code is None:
                             assert cm is not None
                             done_count += 1
@@ -471,6 +479,10 @@ class DagCompiler:
                         mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots = res_item
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
+                        if task_ram > peak_ram_mb:
+                            peak_ram_mb = task_ram
+                        if task_swap > peak_swap_mb:
+                            peak_swap_mb = task_swap
                         if err_code is None and cm is not None and mod not in compiled:
                             done_count += 1
                             compiled[mod] = cm
@@ -564,6 +576,8 @@ class DagCompiler:
             compiled=compiled,
             total_ms=total_ms,
             peak_mem_mb=peak_mem_mb,
+            peak_ram_mb=peak_ram_mb,
+            peak_swap_mb=peak_swap_mb,
             error_code=error_code,
             diagnostic=diagnostic,
             backoff_steps=backoff_steps,

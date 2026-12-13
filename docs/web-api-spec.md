@@ -192,9 +192,27 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
     "file_count": 2,
     "olean_total_mb": 1.45,
     "peak_mem_mb": 3420.5,
+    "peak_ram_mb": 3420.5,
+    "peak_swap_mb": 0.0,
     "cache_hits": 0,
     "cache_misses": 1,
-    "dep_rebuilt_count": 1
+    "dep_rebuilt_count": 1,
+    "observed_sandbox_cpu_usec": 18420000,
+    "compile_modules_total": 2,
+    "compile_modules_done": 2,
+    "compile_bytes_total": 4096,
+    "compile_bytes_done": 4096,
+    "compile_completion_ratio": 1.0,
+    "compile_backoff_steps": 0,
+    "compile_final_profile": "2j1t",
+    "replay_modules_total": 2,
+    "replay_modules_done": 2,
+    "replay_bytes_total": 4096,
+    "replay_bytes_done": 4096,
+    "replay_completion_ratio": 1.0,
+    "replay_backoff_steps": 0,
+    "replay_final_profile": "2j1t",
+    "failure_phase": null
   },
   "submission_dag": {
     "Conjectures.Cuts.TaskDemo": ["Conjectures.Cuts.TaskDemo.M01"],
@@ -374,6 +392,12 @@ def verify_ci_v4_webhook(
 
 - `event_type` 取值：`"running"` | `"phase"` | `"completed"` | `"cancelled"`。
 - **幂等去重**：Web 必须按 `event_id` 幂等去重，且按 `(job_id, attempt)` 与状态单调性防止乱序覆盖（终态 `accepted`/`rejected`/`error`/`cancelled` 不应被延迟到达的 `running`/`phase` 覆盖）。
+- **态势感知指标（`metrics`，均向后兼容可为 `null`）**：
+  - `compile_modules_done` / `compile_modules_total`、`compile_bytes_done` / `compile_bytes_total`、`compile_completion_ratio`：编译阶段完成度，采用防空文件填充的 `min(done_modules / total_modules, done_bytes / total_bytes)`。
+  - `compile_backoff_steps`、`compile_final_profile`（如 `"1j1t"`）：编译阶段 OOM 降级次数与最终并发档位。
+  - `replay_modules_done` / `replay_modules_total`、`replay_bytes_done` / `replay_bytes_total`、`replay_completion_ratio`、`replay_backoff_steps`、`replay_final_profile`：`leck` 重放阶段同构进度与降级遥测（无 `--progress jsonl` 支持时失败场景 `replay_modules_done` / `replay_completion_ratio` 为 `null`）。
+  - `peak_ram_mb` / `peak_swap_mb`：沙箱物理 RAM 与 ZRAM 峰值拆分。
+  - `failure_phase`：非 `accepted` 终态时的中止阶段（`fetching_bundle` / `fetching_cache` / `compiling_deps` / `compiling` / `replaying` / `checking_statement`），可用于精确区分编译阶段与重放阶段的 `oom_killed`。
 
 ### 4.3 Merge Train 归档回调：`POST {callback_base}/archived`
 

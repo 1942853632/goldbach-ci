@@ -160,6 +160,7 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
     assert out.peak_mem_mb == 64000.0
     assert [(c["j"], c["t"], c["lean_num_threads"]) for c in sb.calls] == [(4, 1, 1), (2, 1, 1), (1, 1, 1)]
     assert stages == [
+        "hashing 6 modules for leck",
         "leck kernel replay (4j/1t)",
         "leck kernel replay (2j/1t, backoff #1)",
         "leck kernel replay (1j/1t, backoff #2)",

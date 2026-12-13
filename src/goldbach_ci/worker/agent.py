@@ -58,6 +58,7 @@ from ..shared.protocol import (
     WorkerHeartbeatResponse,
     WorkerLeaseRequest,
     WorkerLeaseResponse,
+    compute_effective_completion_ratio,
 )
 from .cache import SharedLocalCache
 from .compiler import DagCompiler, build_effective_ladder
@@ -938,6 +939,7 @@ class WorkerAgent:
             )
         except _JobCancelledError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            metrics.failure_phase = JobPhase.FETCHING_BUNDLE.value
             log_line("[CANCEL] Job cancelled by master during bundle download")
             return (
                 JobResultRequest(
@@ -951,6 +953,7 @@ class WorkerAgent:
             )
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            metrics.failure_phase = JobPhase.FETCHING_BUNDLE.value
             log_line(f"[FAIL] TIME bundle download exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
             return (
                 JobResultRequest(
@@ -964,6 +967,7 @@ class WorkerAgent:
             )
 
         if lease.bundle_sha256 and sha256_bytes(raw_archive) != lease.bundle_sha256:
+            metrics.failure_phase = JobPhase.FETCHING_BUNDLE.value
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
@@ -976,6 +980,7 @@ class WorkerAgent:
             )
         files, viols = extract_and_validate_tar_gz(raw_archive, bundle_profile=lease.bundle_profile)
         if viols or not files:
+            metrics.failure_phase = JobPhase.FETCHING_BUNDLE.value
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
@@ -1026,6 +1031,7 @@ class WorkerAgent:
         if dep_err is not None:
             return dep_err, artifact_paths
         if cancel_event.is_set():
+            metrics.failure_phase = JobPhase.COMPILING.value
             log_line("[CANCEL] Job cancelled by master before compiling")
             return (
                 JobResultRequest(
@@ -1040,8 +1046,14 @@ class WorkerAgent:
             )
         snap_id = self._base_snapshot_id or ""
 
+        module_bytes: dict[str, int] = {
+            mod: len(files.get(relpath_from_module(mod), b"")) for mod in lease.submission_dag
+        }
+        total_sub_modules = len(lease.submission_dag)
+        total_sub_bytes = sum(module_bytes.values())
+
         # 4. Compile submission DAG modules in parallel (independent compile_timeout_s, live-extensible!)
-        await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
+        await self._report_phase(lease, JobPhase.COMPILING, f"0/{total_sub_modules} modules")
         t_compile_start = time.monotonic()
 
         def compile_deadline() -> float:
@@ -1049,6 +1061,14 @@ class WorkerAgent:
 
         compile_budget = max(0.0, compile_deadline() - time.monotonic())
         if compile_budget <= 0:
+            metrics.compile_modules_total = total_sub_modules
+            metrics.compile_modules_done = 0
+            metrics.compile_bytes_total = total_sub_bytes
+            metrics.compile_bytes_done = 0
+            metrics.compile_completion_ratio = compute_effective_completion_ratio(
+                0, total_sub_modules, 0, total_sub_bytes
+            )
+            metrics.failure_phase = JobPhase.COMPILING.value
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
@@ -1075,17 +1095,37 @@ class WorkerAgent:
             deadline_fn=compile_deadline,
             compile_profile=lease.compile_profile,
         )
+        done_sub_modules = len(sub_res.compiled)
+        done_sub_bytes = sum(module_bytes.get(m, 0) for m in sub_res.compiled)
         metrics.compile_ms = sub_res.total_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, sub_res.peak_mem_mb)
+        metrics.peak_ram_mb = max(metrics.peak_ram_mb or 0.0, sub_res.peak_ram_mb)
+        metrics.peak_swap_mb = max(metrics.peak_swap_mb or 0.0, sub_res.peak_swap_mb)
         metrics.olean_total_mb = round(sum(c.olean_bytes for c in sub_res.compiled.values()) / (1024 * 1024), 2)
+        metrics.compile_modules_total = total_sub_modules
+        metrics.compile_modules_done = done_sub_modules
+        metrics.compile_bytes_total = total_sub_bytes
+        metrics.compile_bytes_done = done_sub_bytes
+        metrics.compile_completion_ratio = compute_effective_completion_ratio(
+            done_sub_modules, total_sub_modules, done_sub_bytes, total_sub_bytes
+        )
+        metrics.compile_backoff_steps = sub_res.backoff_steps
+        metrics.compile_final_profile = f"{sub_res.final_profile[0]}j{sub_res.final_profile[1]}t"
         if not sub_res.ok:
+            metrics.failure_phase = JobPhase.COMPILING.value
             verdict = Verdict.ERROR if sub_res.error_code == "cancelled" else Verdict.REJECTED
+            diag = sub_res.diagnostic
+            if sub_res.error_code == "compile_timeout" and metrics.compile_completion_ratio is not None:
+                diag = (
+                    f"{diag} [progress: {done_sub_modules}/{total_sub_modules} modules, "
+                    f"{done_sub_bytes}/{total_sub_bytes} B, effective={metrics.compile_completion_ratio * 100:.1f}%]"
+                )
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
                     verdict=verdict,
                     error_code=sub_res.error_code,
-                    diagnostic=sub_res.diagnostic,
+                    diagnostic=diag,
                     metrics=metrics,
                     new_artifacts=new_artifacts,  # Only rebuilt official deps; rejected submission discarded
                 ),
@@ -1106,6 +1146,7 @@ class WorkerAgent:
 
         # 5. Final kernel judgment via `leck match` CLI (independent replay_timeout_s, live-extensible!)
         if cancel_event.is_set():
+            metrics.failure_phase = JobPhase.REPLAYING.value
             log_line("[CANCEL] Job cancelled by master before Leck replay")
             return (
                 JobResultRequest(
@@ -1126,6 +1167,7 @@ class WorkerAgent:
 
         replay_budget = max(0.0, replay_deadline() - time.monotonic())
         if replay_budget <= 0:
+            metrics.failure_phase = JobPhase.REPLAYING.value
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
@@ -1166,11 +1208,28 @@ class WorkerAgent:
             deadline_fn=replay_deadline,
             compile_peak_mem_mb=sub_res.peak_mem_mb,
             compile_backoff_steps=sub_res.backoff_steps,
-            submission_module_count=len(lease.submission_dag),
+            submission_module_count=total_sub_modules,
+            submission_modules=set(lease.submission_dag.keys()),
             stage_fn=lambda detail: self._set_stage(JobPhase.REPLAYING.value, detail),
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
+        metrics.peak_ram_mb = max(metrics.peak_ram_mb or 0.0, leck_out.peak_ram_mb)
+        metrics.peak_swap_mb = max(metrics.peak_swap_mb or 0.0, leck_out.peak_swap_mb)
+        metrics.replay_modules_total = total_sub_modules
+        metrics.replay_bytes_total = total_sub_bytes
+        metrics.replay_backoff_steps = leck_out.backoff_steps
+        metrics.replay_final_profile = f"{leck_out.final_profile[0]}j{leck_out.final_profile[1]}t"
+        if leck_out.replayed_modules is not None:
+            replay_done_mods = len(leck_out.replayed_modules)
+            replay_done_bytes = sum(module_bytes.get(m, 0) for m in leck_out.replayed_modules)
+            metrics.replay_modules_done = replay_done_mods
+            metrics.replay_bytes_done = replay_done_bytes
+            metrics.replay_completion_ratio = compute_effective_completion_ratio(
+                replay_done_mods, total_sub_modules, replay_done_bytes, total_sub_bytes
+            )
+        if leck_out.verdict != Verdict.ACCEPTED:
+            metrics.failure_phase = JobPhase.REPLAYING.value
 
         # 6. On ACCEPTED: publish ALL segmented submission .oleans + paired .leck.tar.gz into host shared cache & OSS
         # Run all disk copying, hashing, and streaming gzip packaging in a worker thread so the asyncio
@@ -1539,6 +1598,7 @@ class WorkerAgent:
             )
         except _JobCancelledError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            metrics.failure_phase = JobPhase.FETCHING_CACHE.value
             log_line("[CANCEL] Job cancelled by master during cache/source fetch")
             return JobResultRequest(
                 lease_token=lease.lease_token,
@@ -1550,6 +1610,7 @@ class WorkerAgent:
             )
         except TimeoutError:
             metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            metrics.failure_phase = JobPhase.FETCHING_CACHE.value
             log_line(f"[FAIL] TIME remote cache/source fetch exceeded cache_fetch_timeout_s={limits.cache_fetch_timeout_s}s")
             return JobResultRequest(
                 lease_token=lease.lease_token,
@@ -1561,6 +1622,7 @@ class WorkerAgent:
 
         metrics.cache_fetch_ms = int((time.monotonic() - t_fetch) * 1000)
         if source_mismatch_err is not None:
+            metrics.failure_phase = JobPhase.FETCHING_CACHE.value
             log_line(f"[FAIL] SRC  {source_mismatch_err}")
             return JobResultRequest(
                 lease_token=lease.lease_token,
@@ -1574,6 +1636,7 @@ class WorkerAgent:
             m for m in lease.external_dag if m not in cached_ext_modules and m not in downloaded_sources
         )
         if still_missing:
+            metrics.failure_phase = JobPhase.FETCHING_CACHE.value
             diag = (
                 f"pinned official source unavailable at commit {lease.target_main_sha or 'unknown'}: "
                 f"{', '.join(still_missing[:5])}"
@@ -1637,6 +1700,7 @@ class WorkerAgent:
         await self._report_phase(lease, JobPhase.COMPILING_DEPS, _format_dep_progress())
         dep_budget = stage_budget(limits.dep_compile_timeout_s)
         if dep_budget <= 0:
+            metrics.failure_phase = JobPhase.COMPILING_DEPS.value
             return JobResultRequest(
                 lease_token=lease.lease_token,
                 verdict=Verdict.ERROR,
@@ -1660,6 +1724,8 @@ class WorkerAgent:
         )
         metrics.dep_compile_ms = dep_res.total_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, dep_res.peak_mem_mb)
+        metrics.peak_ram_mb = max(metrics.peak_ram_mb or 0.0, dep_res.peak_ram_mb)
+        metrics.peak_swap_mb = max(metrics.peak_swap_mb or 0.0, dep_res.peak_swap_mb)
 
         def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
             published: list[tuple[str, Path, ArtifactDescriptor]] = []
@@ -1691,6 +1757,7 @@ class WorkerAgent:
             metrics.dep_rebuilt_count += 1
 
         if not dep_res.ok:
+            metrics.failure_phase = JobPhase.COMPILING_DEPS.value
             return JobResultRequest(
                 lease_token=lease.lease_token,
                 verdict=Verdict.ERROR,
@@ -1746,6 +1813,7 @@ class WorkerAgent:
         if dep_err is not None:
             return dep_err, artifact_paths
         if cancel_event.is_set():
+            metrics.failure_phase = JobPhase.CHECKING_STATEMENT.value
             log_line("[CANCEL] Job cancelled by master before checking statement")
             return (
                 JobResultRequest(
@@ -1761,6 +1829,7 @@ class WorkerAgent:
 
         stmt_budget = stage_budget(limits.statement_timeout_s)
         if stmt_budget <= 0:
+            metrics.failure_phase = JobPhase.CHECKING_STATEMENT.value
             return (
                 JobResultRequest(
                     lease_token=lease.lease_token,
@@ -1809,6 +1878,10 @@ class WorkerAgent:
         )
         metrics.leck_replay_ms = out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, out.peak_mem_mb)
+        metrics.peak_ram_mb = max(metrics.peak_ram_mb or 0.0, out.peak_ram_mb)
+        metrics.peak_swap_mb = max(metrics.peak_swap_mb or 0.0, out.peak_swap_mb)
+        if out.verdict != Verdict.ACCEPTED:
+            metrics.failure_phase = JobPhase.CHECKING_STATEMENT.value
         return (
             JobResultRequest(
                 lease_token=lease.lease_token,
@@ -1852,6 +1925,7 @@ class WorkerAgent:
         artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
         new_artifacts: list[ArtifactDescriptor] = []
         files_sha256: dict[str, str] = {}
+        files_bytes: dict[str, int] = {}
         entry_sha = ""
 
         if lease.bundle_get_url:
@@ -1860,6 +1934,7 @@ class WorkerAgent:
             files, _ = extract_and_validate_tar_gz(raw_archive, bundle_profile=lease.bundle_profile)
             for rel, content in files.items():
                 files_sha256[rel] = sha256_bytes(content)
+                files_bytes[rel] = len(content)
             entry_rel = lease.entry_file or relpath_from_module(lease.module)
             entry_sha = files_sha256.get(entry_rel, "")
 
@@ -1986,8 +2061,23 @@ class WorkerAgent:
 
         if lease.submission_dag:
             await self._report_phase(lease, JobPhase.COMPILING, f"0/{len(lease.submission_dag)} modules")
+        mock_mod_bytes = {mod: files_bytes.get(relpath_from_module(mod), 0) for mod in lease.submission_dag}
+        mock_total_mods = len(lease.submission_dag)
+        mock_total_bytes = sum(mock_mod_bytes.values())
+        mock_done_mods = 0
+        mock_done_bytes = 0
         for idx, mod in enumerate(lease.submission_dag, start=1):
             if cancel_event.is_set():
+                metrics.compile_modules_total = mock_total_mods
+                metrics.compile_modules_done = mock_done_mods
+                metrics.compile_bytes_total = mock_total_bytes
+                metrics.compile_bytes_done = mock_done_bytes
+                metrics.compile_completion_ratio = compute_effective_completion_ratio(
+                    mock_done_mods, mock_total_mods, mock_done_bytes, mock_total_bytes
+                )
+                metrics.compile_backoff_steps = 0
+                metrics.compile_final_profile = "1j1t"
+                metrics.failure_phase = JobPhase.COMPILING.value
                 return (
                     JobResultRequest(
                         lease_token=lease.lease_token,
@@ -2001,6 +2091,8 @@ class WorkerAgent:
             self._set_stage(JobPhase.COMPILING.value, f"{idx}/{len(lease.submission_dag)}")
             log_line(f"[{idx}/{len(lease.submission_dag)}] OK   {mod}  wall=0.01s  peak=0.10GiB  olean=0.01MiB")
             metrics.compile_ms += 10
+            mock_done_mods += 1
+            mock_done_bytes += mock_mod_bytes.get(mod, 0)
             ck = compute_cache_key(
                 base_snapshot_id=snap_id,
                 lean_version_id=self.cfg.expected_lean_version,
@@ -2022,6 +2114,15 @@ class WorkerAgent:
             )
 
         if lease.kind != JobKind.CHECK_STATEMENT:
+            metrics.compile_modules_total = mock_total_mods
+            metrics.compile_modules_done = mock_done_mods
+            metrics.compile_bytes_total = mock_total_bytes
+            metrics.compile_bytes_done = mock_done_bytes
+            metrics.compile_completion_ratio = compute_effective_completion_ratio(
+                mock_done_mods, mock_total_mods, mock_done_bytes, mock_total_bytes
+            )
+            metrics.compile_backoff_steps = 0
+            metrics.compile_final_profile = "1j1t"
             await self._report_phase(
                 lease,
                 JobPhase.COMPILED,
@@ -2029,6 +2130,15 @@ class WorkerAgent:
                 metrics=metrics,
             )
             await self._report_phase(lease, JobPhase.REPLAYING, "leck kernel replay (mock)")
+            metrics.replay_modules_total = mock_total_mods
+            metrics.replay_modules_done = mock_total_mods
+            metrics.replay_bytes_total = mock_total_bytes
+            metrics.replay_bytes_done = mock_total_bytes
+            metrics.replay_completion_ratio = compute_effective_completion_ratio(
+                mock_total_mods, mock_total_mods, mock_total_bytes, mock_total_bytes
+            )
+            metrics.replay_backoff_steps = 0
+            metrics.replay_final_profile = "1j1t"
 
         manifest = (
             ProofManifest(

@@ -170,6 +170,31 @@ class SourceGrant(BaseModel):
     expires_at: datetime
 
 
+def compute_effective_completion_ratio(
+    done_modules: int | None,
+    total_modules: int | None,
+    done_bytes: int | None = None,
+    total_bytes: int | None = None,
+) -> float | None:
+    """Compute anti-padding completion ratio `min(module_ratio, byte_ratio)` in `[0.0, 1.0]`.
+
+    Returns `None` when `total_modules` is unknown or zero (e.g. phase never entered).
+    When byte totals are available (> 0), taking `min(module_ratio, byte_ratio)` prevents
+    gaming module-count ratios by padding a submission with trivial tiny helper files.
+    """
+    if total_modules is None or total_modules <= 0 or done_modules is None:
+        return None
+    clamped_mods = max(0, min(int(done_modules), int(total_modules)))
+    mod_ratio = clamped_mods / float(total_modules)
+    if total_bytes is not None and total_bytes > 0 and done_bytes is not None:
+        clamped_bytes = max(0, min(int(done_bytes), int(total_bytes)))
+        byte_ratio = clamped_bytes / float(total_bytes)
+        ratio = min(mod_ratio, byte_ratio)
+    else:
+        ratio = mod_ratio
+    return round(max(0.0, min(1.0, ratio)), 4)
+
+
 class JobMetrics(BaseModel):
     queue_wait_ms: int = 0
     guard_ms: int | None = 0
@@ -181,6 +206,8 @@ class JobMetrics(BaseModel):
     file_count: int = 0
     olean_total_mb: float = 0.0
     peak_mem_mb: float = 0.0
+    peak_ram_mb: float | None = Field(default=None, ge=0.0)
+    peak_swap_mb: float | None = Field(default=None, ge=0.0)
     cache_hits: int = 0
     cache_misses: int = 0
     dep_rebuilt_count: int = 0
@@ -192,6 +219,44 @@ class JobMetrics(BaseModel):
             "Sampled lower bound for this attempt: sum of the maximum observed cgroup v2 usage_usec "
             "per job sandbox unit. May omit unobserved units and CPU after the final sample. "
             "Excludes work outside those units; null when no sample was available."
+        ),
+    )
+    compile_modules_total: int | None = Field(default=None, ge=0)
+    compile_modules_done: int | None = Field(default=None, ge=0)
+    compile_bytes_total: int | None = Field(default=None, ge=0)
+    compile_bytes_done: int | None = Field(default=None, ge=0)
+    compile_completion_ratio: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Anti-padding effective compile completion ratio: min(module_ratio, byte_ratio) "
+            "over submission modules; null when compile phase was not entered."
+        ),
+    )
+    compile_backoff_steps: int | None = Field(default=None, ge=0)
+    compile_final_profile: str | None = Field(default=None, max_length=16)
+    replay_modules_total: int | None = Field(default=None, ge=0)
+    replay_modules_done: int | None = Field(default=None, ge=0)
+    replay_bytes_total: int | None = Field(default=None, ge=0)
+    replay_bytes_done: int | None = Field(default=None, ge=0)
+    replay_completion_ratio: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Anti-padding effective Leck replay completion ratio: min(module_ratio, byte_ratio) "
+            "over submission modules; null when replay progress telemetry was unavailable."
+        ),
+    )
+    replay_backoff_steps: int | None = Field(default=None, ge=0)
+    replay_final_profile: str | None = Field(default=None, max_length=16)
+    failure_phase: str | None = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Execution phase where a non-accepted job terminated "
+            "(e.g. fetching_bundle, fetching_cache, compiling_deps, compiling, replaying, checking_statement)."
         ),
     )
 
