@@ -139,6 +139,7 @@ class MasterContext:
             submitter=detail.submitter,
             extra_compile_timeout_s=detail.extra_compile_timeout_s,
             extra_replay_timeout_s=detail.extra_replay_timeout_s,
+            verification_extension_seconds=detail.verification_extension_seconds,
         )
         upd: dict[str, Any] = {
             "effective_compile_timeout_s": limits.compile_timeout_s,
@@ -217,6 +218,7 @@ class MasterContext:
             submitter=str(row.get("submitter") or ""),
             extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
             extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
+            verification_extension_seconds=int(row["verification_extension_seconds"]),
         )
         return JobTimeoutBoostResponse(
             job_id=row["job_id"],

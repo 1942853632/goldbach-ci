@@ -64,18 +64,20 @@ class JobsMixin:
         max_attempts: int = 2,
         target_main_sha: str | None = None,
         priority: int = 0,
+        verification_priority: bool = False,
         compile_profile: str | None = None,
         bundle_profile: BundleProfile = BundleProfile.STANDARD,
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
         timeout_boost_reason: str = "",
+        verification_extension_seconds: int = 0,
         parse_ms: int | None = None,
         guard_ms: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
         log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
-        eff_priority = max(0, min(10, int(priority)))
+        eff_priority = 1 if verification_priority else max(0, min(10, int(priority)))
         extra_c = max(0, int(extra_compile_timeout_s))
         extra_r = max(0, int(extra_replay_timeout_s))
         boost_reason = (timeout_boost_reason or "").strip()[:256]
@@ -86,8 +88,8 @@ class JobsMixin:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, priority, compile_profile, bundle_profile,
-                    extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
+                    job_id, task_id, kind, tier, priority, verification_priority, compile_profile, bundle_profile,
+                    extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason, verification_extension_seconds,
                     module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
                     submission_dag_json, external_dag_json, external_sources_sha256_json,
@@ -96,8 +98,8 @@ class JobsMixin:
                     bundle_key, bundle_sha256, file_count, target_main_sha, parse_ms, guard_ms,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -113,11 +115,13 @@ class JobsMixin:
                     kind.value,
                     tier,
                     eff_priority,
+                    verification_priority,
                     compile_profile,
                     bundle_profile.value,
                     extra_c,
                     extra_r,
                     boost_reason,
+                    verification_extension_seconds,
                     module,
                     entry_file,
                     frozen_statement,
@@ -380,7 +384,8 @@ class JobsMixin:
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
-        Priority: build_base_snapshot > official goldbach-assembly > priority DESC > created_at ASC.
+        Priority: base snapshot > official goldbach-assembly > explicit priority > paid > normal.
+        Paid jobs share priority 1 for quota accounting and use insertion order to break timestamp ties.
         When boosted or priority concurrency limits are configured, temporarily throttled jobs
         are skipped without head-of-line blocking normal jobs behind them.
         """
@@ -405,6 +410,11 @@ class JobsMixin:
                 else True
             )
 
+            match_profile = "" if supports_bundle_profiles else "AND bundle_profile = 'standard' "
+            priority_order = (
+                "priority DESC, verification_priority ASC, created_at ASC, "
+                "CASE WHEN verification_priority = 1 THEN rowid END ASC"
+            )
             target_snap = self.get_kv("target_base_snapshot_id")
             if target_snap and base_snapshot_id != target_snap:
                 # Only allow claiming build_base_snapshot until synced with target snapshot
@@ -417,12 +427,11 @@ class JobsMixin:
                 candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
                     "AND (? OR kind != 'check_statement') "
-                    "AND (? OR bundle_profile = 'standard') "
-                    "ORDER BY CASE "
+                    f"{match_profile}ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
-                    "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
-                    (tier, can_run_stmt, supports_bundle_profiles),
+                    f"ELSE 2 END, {priority_order} LIMIT 64",
+                    (tier, can_run_stmt),
                 ).fetchall()
             if not candidates:
                 return None
@@ -536,14 +545,14 @@ class JobsMixin:
                         prio_filter = f"(kind != 'check_statement' AND priority > 0 {unthrottled_clause})"
                     prio_fallback = self._conn.execute(
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND {prio_filter} "
-                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        f"{match_profile}ORDER BY {priority_order} LIMIT 64",
                         tuple(excl_params),
                     ).fetchall()
                     row = _pick_candidate(prio_fallback)
                 elif can_run_stmt:
                     stmt_fallback = self._conn.execute(
                         "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'check_statement' "
-                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        f"{match_profile}ORDER BY {priority_order} LIMIT 64",
                         (tier,),
                     ).fetchall()
                     row = _pick_candidate(stmt_fallback)
@@ -552,7 +561,7 @@ class JobsMixin:
                 if row is None:
                     fallback_candidates = self._conn.execute(
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND priority = 0 {stmt_clause}"
-                        "ORDER BY created_at ASC LIMIT 64",
+                        f"{match_profile}ORDER BY created_at ASC LIMIT 64",
                         (tier,),
                     ).fetchall()
                     row = _pick_candidate(fallback_candidates)
@@ -1140,6 +1149,7 @@ class JobsMixin:
             diagnostic=r["diagnostic"],
             log_bytes=int(r["log_bytes"]),
             timeout_boost_reason=str(r["timeout_boost_reason"] or "") if "timeout_boost_reason" in r.keys() else "",
+            verification_extension_seconds=int(r["verification_extension_seconds"]),
             timeout_boost_history=boost_history,
             parse_ms=r["parse_ms"],
             guard_ms=r["guard_ms"],

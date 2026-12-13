@@ -308,10 +308,12 @@ class JobSubmitMeta(BaseModel):
     bundle_profile: BundleProfile = BundleProfile.STANDARD
     tier: str = "standard"
     priority: int = Field(default=0, ge=0, le=10)
+    verification_priority: bool = Field(default=False, strict=True)
     compile_profile: str | None = None
     extra_compile_timeout_s: int = Field(default=0, ge=0)
     extra_replay_timeout_s: int = Field(default=0, ge=0)
     timeout_boost_reason: str = Field(default="", max_length=256)
+    verification_extension_seconds: int = Field(default=0, strict=True, ge=1800, le=1800)
     module: str
     entry_file: str | None = None
     frozen_statement: str
@@ -1080,6 +1082,7 @@ class JobDetailResponse(JobSummaryView):
     diagnostic: str = ""
     log_bytes: int = 0
     timeout_boost_reason: str = ""
+    verification_extension_seconds: int = 0
     effective_compile_timeout_s: int | None = None
     effective_replay_timeout_s: int | None = None
     effective_job_timeout_s: int | None = None

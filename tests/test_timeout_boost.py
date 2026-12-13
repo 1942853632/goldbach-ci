@@ -83,6 +83,103 @@ def _proof_payload(
     return meta, bundle
 
 
+@pytest.mark.parametrize("value", [0, -1800, 1799, 1801, "1800", 1800.0, True, None])
+def test_points_extension_rejects_invalid_metadata(value: object) -> None:
+    from goldbach_ci.shared.protocol import JobSubmitMeta
+
+    meta, _ = _proof_payload("invalid-points")
+    meta["verification_extension_seconds"] = value
+    with pytest.raises(ValueError, match="verification_extension_seconds"):
+        JobSubmitMeta.model_validate_json(json.dumps(meta))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_timeout_s", [0, 12600])
+async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path: Path, job_timeout_s: int) -> None:
+    cfg = _make_cfg(tmp_path)
+    cfg.tiers["grh"].job_timeout_s = job_timeout_s
+    base = cfg.tiers["grh"]
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    token = issue_worker_jwt(
+        secret=cfg.jwt_secret, worker_id="grh-1", tier="grh", trust=TrustLevel.TRUSTED,
+        days=7, master_url=cfg.public_url,
+    ).jwt
+    worker = {"Authorization": f"Bearer {token}"}
+    meta, bundle = _proof_payload("paid-points")
+    paid = dict(meta, verification_extension_seconds=1800)
+    files = {"bundle": ("bundle.tar.gz", bundle, "application/gzip")}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert (await client.get("/ci/v4/capabilities")).status_code == 401
+        capabilities = await client.get("/ci/v4/capabilities", headers=web)
+        assert capabilities.status_code == 200
+        assert capabilities.json() == {"verification_extension_seconds": 1800, "verification_priority": True}
+        for headers, status in [({}, 401), (web, 202), (web, 200)]:
+            response = await client.post("/ci/v4/jobs", data={"meta": json.dumps(paid)}, files=files, headers=headers)
+            assert response.status_code == status, response.text
+            if status != 401:
+                assert response.json()["effective_replay_timeout_s"] == base.replay_timeout_s + 1800
+                assert response.json()["effective_job_timeout_s"] == base.effective_job_timeout_s()
+        mismatch = await client.post("/ci/v4/jobs", data={"meta": json.dumps(meta)}, files=files, headers=web)
+        assert mismatch.status_code == 409
+        for attempt in (1, 2):
+            response = await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=worker)
+            assert response.status_code == 200, response.text
+            lease = response.json()
+            assert lease["attempt"] == attempt
+            limits = ResourceLimits.model_validate(lease["resource_limits"])
+            assert limits.replay_timeout_s == base.replay_timeout_s + 1800
+            assert limits.compile_timeout_s == base.compile_timeout_s
+            assert limits.effective_job_timeout_s() == base.effective_job_timeout_s()
+            hb = await client.post(
+                "/api/worker/v1/heartbeat", headers=worker,
+                json={"hostname": "test-host", "active_jobs": [{
+                    "job_id": meta["job_id"], "lease_token": lease["lease_token"], "stage": "replaying",
+                }]},
+            )
+            assert hb.status_code == 200, hb.text
+            assert hb.json()["lease_extended_s"] == cfg.lease_timeout_s
+            assert meta["job_id"] not in hb.json()["active_job_limits"]
+            if attempt == 1:
+                store = app.state.store
+                with store._lock:
+                    store._conn.execute("UPDATE jobs SET lease_expires_at = 0 WHERE job_id = ?", (meta["job_id"],))
+                    store._conn.commit()
+                requeued, failed = store.reap_expired_leases(cfg.lease_timeout_s)
+                assert [row["job_id"] for row in requeued] == [meta["job_id"]]
+                assert not failed
+
+
+@pytest.mark.asyncio
+async def test_points_extension_respects_replay_cap_without_affecting_normal_jobs(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, max_replay_timeout_s=5000)
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    meta, bundle = _proof_payload("cap-points")
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        capabilities = await client.get("/ci/v4/capabilities", headers=web)
+        assert capabilities.json() == {"verification_extension_seconds": 0, "verification_priority": True}
+        for request_meta, status, code in [
+            (dict(meta, verification_extension_seconds=1800, kind="check_statement"), 422, "verification_extension_not_supported"),
+            (dict(meta, verification_extension_seconds=1800, extra_compile_timeout_s=10), 422, "conflicting_timeout_boost"),
+            (dict(meta, verification_extension_seconds=1800), 422, "verification_extension_exceeds_limit"),
+            (meta, 202, None),
+        ]:
+            response = await client.post(
+                "/ci/v4/jobs", data={"meta": json.dumps(request_meta)},
+                files={"bundle": ("bundle.tar.gz", bundle, "application/gzip")}, headers=web,
+            )
+            assert response.status_code == status, response.text
+            if code:
+                assert response.json()["code"] == code
+            else:
+                assert response.json()["effective_replay_timeout_s"] == cfg.tiers["grh"].replay_timeout_s
+
+
 @pytest.mark.asyncio
 async def test_timeout_boost_policy_validation_and_live_extension(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)

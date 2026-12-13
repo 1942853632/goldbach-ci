@@ -90,6 +90,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     submitter=str(jrow.get("submitter") or ""),
                     extra_compile_timeout_s=ec,
                     extra_replay_timeout_s=er,
+                    verification_extension_seconds=int(jrow["verification_extension_seconds"]),
                 )
         target_snap = master_store.get_target_base_snapshot()
         if target_snap is not None and req.base_snapshot_id != target_snap.snapshot_id:
@@ -149,6 +150,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             submitter=str(row.get("submitter") or ""),
             extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
             extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
+            verification_extension_seconds=int(row["verification_extension_seconds"]),
         )
         lease_exp = datetime.fromtimestamp(float(row["lease_expires_at"]), tz=UTC)
         resp = WorkerLeaseResponse(

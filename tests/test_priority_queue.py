@@ -14,9 +14,10 @@ import pytest
 from goldbach_ci.master.app import create_app
 from goldbach_ci.master.db import MasterStore
 from goldbach_ci.master.git_repo import ProofRepoManager
-from goldbach_ci.shared.config import MasterConfig, PriorityQueueConfig, StorageConfig
+from goldbach_ci.master.jwt_auth import issue_worker_jwt
+from goldbach_ci.shared.config import MasterConfig, PriorityQueueConfig, StandardFastLaneConfig, StorageConfig
 from goldbach_ci.shared.hashing import sha256_text
-from goldbach_ci.shared.protocol import JobKind, ResourceLimits
+from goldbach_ci.shared.protocol import JobKind, ResourceLimits, TrustLevel
 
 
 def _make_tar_gz(files: dict[str, str]) -> bytes:
@@ -38,6 +39,7 @@ def _insert_job(
     kind: JobKind = JobKind.VERIFY_PROOF,
     tier: str = "grh",
     priority: int = 0,
+    verification_priority: bool = False,
     submitted_at: datetime | None = None,
 ) -> dict:
     ts = submitted_at or datetime.now(UTC)
@@ -65,6 +67,7 @@ def _insert_job(
         bundle_sha256=None,
         file_count=1,
         priority=priority,
+        verification_priority=verification_priority,
     )
     assert created is True
     return row
@@ -292,3 +295,126 @@ async def test_submit_api_accepts_priority_and_validates_bounds(tmp_path: Path) 
         rd = await client.get("/ci/v4/jobs/job_prio_hi_01", headers=headers)
         assert rd.status_code == 200
         assert rd.json()["priority"] == 10
+
+
+@pytest.mark.asyncio
+async def test_verification_priority_contract_and_worker_leases(tmp_path: Path) -> None:
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        web_callback_base_url="http://web-mock/api/v1/ci-v4",
+        jwt_secret="j" * 40,
+        admin_token="admin-secret-token",
+        web_token="web-secret-token-1234",
+        route_all_to_grh=True,
+        standard_fast_lane=StandardFastLaneConfig(enabled=True),
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+        priority_queue=PriorityQueueConfig(
+            max_concurrent_priority_global=6, max_concurrent_priority_per_submitter=1,
+        ),
+        tiers={
+            tier: ResourceLimits(cpus=4, memory_mb=16384, compile_timeout_s=3600, replay_timeout_s=3600)
+            for tier in ("grh", "standard")
+        },
+    )
+    cfg.ensure_runtime_secrets()
+    repo = ProofRepoManager(cfg.github_sync)
+    repo.set_static_snapshot("abc12345", {})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    stmt = "1 + 1 = 2"
+    archive = _make_tar_gz(
+        {"lean/Conjectures/Cuts/PrioTest.lean": "import Mathlib\n\ntheorem Conjectures.Cuts.PrioTest : 1 + 1 = 2 := rfl\n"}
+    )
+
+    def worker(worker_id: str, tier: str = "grh") -> dict[str, str]:
+        token = issue_worker_jwt(
+            secret=cfg.jwt_secret, worker_id=worker_id, tier=tier, trust=TrustLevel.TRUSTED,
+            days=7, master_url=cfg.public_url,
+        ).jwt
+        return {"Authorization": f"Bearer {token}"}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=cfg.public_url) as client:
+        async def submit(job_id: str, headers: dict[str, str] = web, **overrides):
+            meta = {
+                "job_id": job_id, "task_id": f"L-task-{job_id}", "kind": "verify_proof", "tier": "grh",
+                "module": "Conjectures.Cuts.PrioTest", "entry_file": "lean/Conjectures/Cuts/PrioTest.lean",
+                "frozen_statement": stmt, "statement_sha256": sha256_text(stmt),
+                "submitter": job_id, "submitted_at": "2026-12-12T10:00:00Z", **overrides,
+            }
+            return await client.post(
+                "/ci/v4/jobs", headers=headers, data={"meta": json.dumps(meta)},
+                files={"bundle": ("bundle.tar.gz", archive, "application/gzip")},
+            )
+
+        async def lease(worker_id: str, expected: str, tier: str = "grh"):
+            response = await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=worker(worker_id, tier))
+            assert response.status_code == 200, response.text
+            assert response.json()["job_id"] == expected
+            return response.json()
+
+        assert (await client.get("/ci/v4/capabilities")).status_code == 401
+        capabilities = await client.get("/ci/v4/capabilities", headers=web)
+        assert capabilities.json().get("verification_priority") is True
+        assert (await submit("unauthorized", {}, verification_priority=True)).status_code == 401
+        for value in ("true", "false", 0, 1, 1.0, None, [], {}):
+            invalid = await submit("invalid", verification_priority=value)
+            assert (invalid.status_code, invalid.json()["code"]) == (422, "invalid_meta_json")
+        statement = await submit("statement", kind="check_statement", verification_priority=True)
+        assert (statement.status_code, statement.json()["code"]) == (422, "verification_priority_not_supported")
+
+        assert (await submit("already-running")).status_code == 202
+        running = await lease("grh-running", "already-running")
+        for job_id, options in [
+            ("normal-first", {}), ("normal-second", {"verification_priority": False}),
+            ("paid-first", {"verification_priority": True, "submitter": "alice", "submitter_github_id": 123}),
+            ("paid-alice-next", {"verification_priority": True, "submitter": "renamed", "submitter_github_id": 123}),
+            ("paid-refute", {"verification_priority": True, "kind": "refute", "priority": 10}),
+            ("admin-priority", {"priority": 1}), ("official", {"submitter": "goldbach-assembly"}),
+        ]:
+            response = await submit(job_id, **options)
+            assert response.status_code == 202, response.text
+            assert response.json()["tier"] == "grh"
+        store = app.state.store
+        _insert_job(store, "base", kind=JobKind.BUILD_BASE_SNAPSHOT)
+        # Force both per-user and global quota fallback past the 64-row candidate window.
+        for i in range(65):
+            _insert_job(store, f"paid-blocked-{i}", submitter="blocked-user", verification_priority=True)
+        _insert_job(store, "paid-fallback", submitter="another-user", verification_priority=True)
+
+        assert (await submit("normal-first", verification_priority=False)).status_code == 200
+        original = store.get_job_row("paid-refute")
+        fast_retry = await submit("paid-refute", verification_priority=True, priority=9, tier="retired-tier")
+        assert fast_retry.status_code == 200, fast_retry.text
+        assert fast_retry.json()["priority"] == 1
+        assert fast_retry.json()["tier"] == "grh"
+        assert original["verification_priority"] == 1
+        assert store.get_job_row("paid-refute") == original
+        with store._lock:
+            store._conn.execute(
+                "UPDATE jobs SET created_at = ? WHERE job_id IN ('paid-first', 'paid-alice-next', 'paid-refute')",
+                ("2026-12-12T10:00:00Z",),
+            )
+            store._conn.commit()
+        for job_id, options in [("paid-refute", {}), ("normal-first", {"verification_priority": True})]:
+            conflict = await submit(job_id, **options)
+            assert (conflict.status_code, conflict.json()["code"]) == (409, "verification_priority_conflict")
+
+        hb = await client.post(
+            "/api/worker/v1/heartbeat", headers=worker("std-online", "standard"), json={"hostname": "std"},
+        )
+        assert hb.status_code == 200, hb.text
+        fast = await submit("fast-paid", verification_priority=True)
+        assert fast.status_code == 202, fast.text
+        assert fast.json()["tier"] == "standard"
+        await lease("std-online", "fast-paid", "standard")
+
+        for i, job_id in enumerate([
+            "base", "official", "admin-priority", "paid-first", "paid-refute", "paid-blocked-0",
+            "paid-fallback", "normal-first", "normal-second",
+        ]):
+            await lease(f"grh-{i}", job_id)
+        unchanged = app.state.store.get_job_row("already-running")
+        assert unchanged["status"] == "running"
+        assert unchanged["lease_token"] == running["lease_token"]

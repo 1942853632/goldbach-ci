@@ -490,6 +490,7 @@ class MasterRuntime:
         submitter: str = "",
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
+        verification_extension_seconds: int = 0,
     ) -> ResourceLimits:
         base = self.get_effective_tier_limits(tier)
         pol = self.get_timeout_boost_config()
@@ -510,6 +511,11 @@ class MasterRuntime:
         job_s = base.job_timeout_s
         if job_s > 0 and extra_total_s > 0:
             job_s = max(base.effective_job_timeout_s() + extra_total_s, job_s + extra_total_s)
+
+        if verification_extension_seconds:
+            if job_s == 0:
+                job_s = base.cache_fetch_timeout_s + base.dep_compile_timeout_s + compile_s + replay_s + 60
+            replay_s = min(max(replay_s, replay_cap), replay_s + verification_extension_seconds)
 
         return ResourceLimits(
             cpus=max(0.25, cpus),

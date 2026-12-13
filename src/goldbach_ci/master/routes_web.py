@@ -53,6 +53,33 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
 
     # ── Pathway 1: Web <-> Master (/ci/v4/*) ─────────────────────────
 
+    @router.get("/ci/v4/capabilities", dependencies=[Depends(require_web)])
+    async def capabilities(submitter: str = "") -> JSONResponse:
+        # The Web submits the grh tier; a fast-lane worker may come online before dispatch.
+        tiers = {cfg.grh_tier, "grh"} & cfg.tiers.keys()
+        if cfg.standard_fast_lane.enabled and cfg.standard_fast_lane.tier in cfg.tiers:
+            tiers.add(cfg.standard_fast_lane.tier)
+        seconds = 1800 if "grh" in cfg.tiers and all(
+            has_verification_headroom(tier, submitter, 1800) for tier in tiers
+        ) else 0
+        return JSONResponse(
+            {"verification_extension_seconds": seconds, "verification_priority": True},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def has_verification_headroom(tier: str, submitter: str, seconds: int) -> bool:
+        baseline = runtime.effective_limits(tier, None, None, submitter=submitter)
+        extended = runtime.effective_limits(tier, None, None, submitter=submitter,
+                                            verification_extension_seconds=seconds)
+        return extended.replay_timeout_s - baseline.replay_timeout_s == seconds
+
+    def existing_entitlement_conflict(parsed: JobSubmitMeta, row: dict) -> JSONResponse | None:
+        if parsed.verification_priority != bool(row["verification_priority"]):
+            return _err(409, "verification_priority_conflict", "job_id already has a different verification priority")
+        if parsed.verification_extension_seconds != row["verification_extension_seconds"]:
+            return _err(409, "verification_extension_conflict", "job_id already has a different verification extension")
+        return None
+
     @router.post("/ci/v4/jobs", dependencies=[Depends(require_web)])
     async def submit_job(
         meta: str = Form(...),
@@ -65,17 +92,12 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
         parse_ms = int((time.monotonic() - t0) * 1000)
 
-        if parsed.tier not in cfg.tiers:
-            if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
-                return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
-        try:
-            norm_compile_profile = normalize_compile_profile(parsed.compile_profile)
-        except ValueError as exc:
-            return _err(422, "invalid_compile_profile", str(exc))
-
-        # Idempotent check before unpacking
+        extension = parsed.verification_extension_seconds
+        # A retry returns the stored job before applying current admission rules.
         existing = master_store.get_job_row(parsed.job_id)
         if existing is not None:
+            if conflict := existing_entitlement_conflict(parsed, existing):
+                return conflict
             ex_ec = int(existing.get("extra_compile_timeout_s") or 0)
             ex_er = int(existing.get("extra_replay_timeout_s") or 0)
             ex_lim = runtime.effective_limits(
@@ -85,6 +107,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 submitter=str(existing.get("submitter") or ""),
                 extra_compile_timeout_s=ex_ec,
                 extra_replay_timeout_s=ex_er,
+                verification_extension_seconds=extension,
             )
             resp = JobSubmitResponse(
                 job_id=existing["job_id"],
@@ -105,6 +128,22 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 queued_at=parse_dt(existing["created_at"]) or utc_now(),
             )
             return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+        if parsed.tier not in cfg.tiers:
+            if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
+                return _err(422, "tier_not_found", f"unknown tier {parsed.tier!r}; configured: {sorted(cfg.tiers)}")
+        try:
+            norm_compile_profile = normalize_compile_profile(parsed.compile_profile)
+        except ValueError as exc:
+            return _err(422, "invalid_compile_profile", str(exc))
+
+        if parsed.kind not in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value):
+            if parsed.verification_priority:
+                return _err(422, "verification_priority_not_supported", "verification priority requires a proof replay job")
+            if extension:
+                return _err(422, "verification_extension_not_supported", "verification extension requires a proof replay job")
+        if extension and (parsed.extra_compile_timeout_s or parsed.extra_replay_timeout_s):
+            return _err(422, "conflicting_timeout_boost", "verification extension cannot be combined with submit-time timeout boost")
 
         # Optional maintenance ingress rejection: HTTP 422 triggers immediate user-visible rejection in goldbach-web
         maint = master_store.get_maintenance_state()
@@ -286,6 +325,9 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             b_code, b_msg, b_details = boost_err
             return _err(422, b_code, b_msg, b_details or None)
 
+        if extension and not has_verification_headroom(effective_tier, parsed.submitter, extension):
+            return _err(422, "verification_extension_exceeds_limit", "replay ceiling leaves less than 1800s of headroom")
+
         if target_main_sha:
             await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
 
@@ -315,15 +357,19 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             file_count=file_count,
             max_attempts=cfg.max_attempts,
             priority=parsed.priority,
+            verification_priority=parsed.verification_priority,
             compile_profile=norm_compile_profile,
             bundle_profile=parsed.bundle_profile,
             extra_compile_timeout_s=parsed.extra_compile_timeout_s,
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
             timeout_boost_reason=parsed.timeout_boost_reason,
+            verification_extension_seconds=extension,
             target_main_sha=target_main_sha,
             parse_ms=parse_ms,
             guard_ms=guard_ms,
         )
+        if conflict := existing_entitlement_conflict(parsed, row):
+            return conflict
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()
             if parsed.kind in (JobKind.VERIFY_PROOF.value, JobKind.REFUTE.value) and parsed.task_id:
@@ -348,6 +394,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             submitter=str(row.get("submitter") or ""),
             extra_compile_timeout_s=eff_ec,
             extra_replay_timeout_s=eff_er,
+            verification_extension_seconds=extension,
         )
         resp = JobSubmitResponse(
             job_id=row["job_id"],
@@ -355,10 +402,10 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
             tier=row["tier"],
             priority=int(row.get("priority") or 0),
-            uses_grh=uses_grh,
+            uses_grh=created and uses_grh,
             bundle_sha256=row["bundle_sha256"],
             file_count=int(row["file_count"]),
-            external_imports=sorted(external_dag.keys()),
+            external_imports=sorted(json.loads(row["external_dag_json"] or "{}").keys()),
             extra_compile_timeout_s=eff_ec,
             extra_replay_timeout_s=eff_er,
             effective_compile_timeout_s=eff_lim.compile_timeout_s,
@@ -386,6 +433,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             submitter=detail.submitter,
             extra_compile_timeout_s=detail.extra_compile_timeout_s,
             extra_replay_timeout_s=detail.extra_replay_timeout_s,
+            verification_extension_seconds=detail.verification_extension_seconds,
         )
         return detail.model_copy(
             update={
