@@ -35,6 +35,69 @@ class CacheAndOutboxMixin:
             self._conn.commit()
             return dict(row)
 
+    def lookup_cache_objects(
+        self,
+        items: Sequence[tuple[str, ArtifactKind]],
+    ) -> dict[tuple[str, ArtifactKind], dict[str, Any]]:
+        """Batch lookup available cache objects in a single SQLite lock + transaction."""
+        unique = list(dict.fromkeys(items))
+        if not unique:
+            return {}
+        now_iso = utc_iso()
+        hits: dict[tuple[str, ArtifactKind], dict[str, Any]] = {}
+        with self._lock:
+            hit_params: list[tuple[str, str, str]] = []
+            for cache_key, kind in unique:
+                row = self._conn.execute(
+                    "SELECT * FROM cache_objects WHERE cache_key = ? AND kind = ? AND status = 'available'",
+                    (cache_key, kind.value),
+                ).fetchone()
+                if row is not None:
+                    hits[(cache_key, kind)] = dict(row)
+                    hit_params.append((now_iso, cache_key, kind.value))
+            if hit_params:
+                self._conn.executemany(
+                    "UPDATE cache_objects SET hit_count = hit_count + 1, last_hit_at = ? "
+                    "WHERE cache_key = ? AND kind = ?",
+                    hit_params,
+                )
+                self._conn.commit()
+        return hits
+
+    def register_cache_objects(self, records: Sequence[dict[str, Any]]) -> None:
+        """Batch upsert available cache objects in a single SQLite lock + transaction."""
+        if not records:
+            return
+        now_iso = utc_iso()
+        params = [
+            (
+                rec["cache_key"],
+                rec["kind"].value if isinstance(rec["kind"], ArtifactKind) else str(rec["kind"]),
+                rec["module"],
+                rec["base_snapshot_id"],
+                rec["storage_key"],
+                int(rec["size_bytes"]),
+                rec["sha256"],
+                now_iso,
+            )
+            for rec in records
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO cache_objects (
+                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)
+                ON CONFLICT(cache_key, kind) DO UPDATE SET
+                    storage_key = excluded.storage_key,
+                    size_bytes = excluded.size_bytes,
+                    sha256 = excluded.sha256,
+                    status = 'available'
+                """,
+                params,
+            )
+            self._conn.commit()
+
     def register_cache_object(
         self,
         *,

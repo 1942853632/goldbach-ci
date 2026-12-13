@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import signal
@@ -23,6 +25,11 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 import httpx2
 import psutil
@@ -75,10 +82,12 @@ from .leck_runner import (
     export_module_leck_bundle_to_file,
     index_leck_records,
     install_leck_bundle_manifest,
+    install_leck_bundle_manifest_from_file,
 )
 from .sandbox import SandboxRunner, sandbox_cpu_observer
 from .sysinfo import sample_host_telemetry, sample_self_process_telemetry
 
+_DEFAULT_INSTALL_LECK_BUNDLE_MANIFEST = install_leck_bundle_manifest
 LOG = logging.getLogger("goldbach_ci.worker")
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 
@@ -211,6 +220,48 @@ def reap_orphan_work_dirs(
     """
     if not work_dir.is_dir():
         return []
+    lock_fh = None
+    if _fcntl is not None:
+        try:
+            lock_fh = (work_dir / ".reap.lock").open("a+b")
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_fh is not None:
+                lock_fh.close()
+            return []
+        except OSError:
+            if lock_fh is not None:
+                lock_fh.close()
+                lock_fh = None
+    try:
+        return _reap_orphan_work_dirs_locked(
+            work_dir,
+            current_worker_id=current_worker_id,
+            active_job_dir=active_job_dir,
+            unowned_max_age_s=unowned_max_age_s,
+            now_ts=now_ts,
+        )
+    finally:
+        if lock_fh is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+
+
+def _reap_orphan_work_dirs_locked(
+    work_dir: Path,
+    *,
+    current_worker_id: str,
+    active_job_dir: Path | None = None,
+    unowned_max_age_s: float = _ORPHAN_UNOWNED_MAX_AGE_S,
+    now_ts: float | None = None,
+) -> list[str]:
     now = time.time() if now_ts is None else now_ts
     my_host = socket.gethostname()
     my_pid = os.getpid()
@@ -401,6 +452,8 @@ class WorkerAgent:
         self._current_job_log_fn: Any = None
         self._current_job_peak_mem_mb: float = 0.0
         self._last_orphan_reap_ts: float = 0.0
+        self._orphan_reap_jitter_s: float = random.uniform(-60.0, 60.0)
+        self._orphan_reap_task: asyncio.Task[None] | None = None
         self._current_cancel: asyncio.Event | None = None
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
@@ -500,12 +553,32 @@ class WorkerAgent:
             hb_task.cancel()
             if self._warm_task is not None and not self._warm_task.done():
                 self._warm_task.cancel()
+            if self._orphan_reap_task is not None and not self._orphan_reap_task.done():
+                self._orphan_reap_task.cancel()
             await asyncio.gather(
                 hb_task,
                 *([] if self._warm_task is None else [self._warm_task]),
+                *([] if self._orphan_reap_task is None else [self._orphan_reap_task]),
                 return_exceptions=True,
             )
             await self.close()
+
+    def _maybe_start_orphan_reap(self) -> None:
+        if self._orphan_reap_task is not None and not self._orphan_reap_task.done():
+            return
+
+        async def _run_reap() -> None:
+            try:
+                await asyncio.to_thread(
+                    reap_orphan_work_dirs,
+                    self.work_dir,
+                    current_worker_id=self._worker_id,
+                    active_job_dir=self._current_job_dir,
+                )
+            except Exception as exc:
+                LOG.warning("Background orphan work_dir reap failed: %s", exc)
+
+        self._orphan_reap_task = asyncio.create_task(_run_reap(), name="orphan-work-reap")
 
     def _maybe_start_goal_env_warm(self) -> None:
         if self.cfg.mock_executor or not self.cfg.auto_warm_goal_env:
@@ -675,14 +748,11 @@ class WorkerAgent:
         while True:
             try:
                 self._check_local_upgrade_drift()
-                if (time.monotonic() - self._last_orphan_reap_ts) >= _ORPHAN_REAP_INTERVAL_S:
+                reap_interval = max(60.0, _ORPHAN_REAP_INTERVAL_S + self._orphan_reap_jitter_s)
+                if (time.monotonic() - self._last_orphan_reap_ts) >= reap_interval:
                     self._last_orphan_reap_ts = time.monotonic()
-                    await asyncio.to_thread(
-                        reap_orphan_work_dirs,
-                        self.work_dir,
-                        current_worker_id=self._worker_id,
-                        active_job_dir=self._current_job_dir,
-                    )
+                    self._orphan_reap_jitter_s = random.uniform(-60.0, 60.0)
+                    self._maybe_start_orphan_reap()
                 resp = await self.send_heartbeat_once()
                 if resp is None:
                     # Fatal auth rejection (401/403) already set self._stop.
@@ -908,6 +978,7 @@ class WorkerAgent:
             except Exception:
                 pass
         finally:
+            self.cache.unpin_active_job_leck(job_id)
             if not result_submitted and local_artifact_paths:
                 for ckey, kind in local_artifact_paths:
                     self.cache.unpin_pending_upload(ckey, kind)
@@ -1060,6 +1131,8 @@ class WorkerAgent:
         )
         if dep_err is not None:
             return dep_err, artifact_paths
+        if ext_cache_keys:
+            await asyncio.to_thread(self.cache.pin_active_job_leck, lease.job_id, list(ext_cache_keys.values()))
         if cancel_event.is_set():
             metrics.failure_phase = JobPhase.COMPILING.value
             log_line("[CANCEL] Job cancelled by master before compiling")
@@ -1218,6 +1291,12 @@ class WorkerAgent:
             for p in src_root.rglob("*.lean")
             for imp in parse_imports_fast(p.read_text(encoding="utf-8", errors="replace"))
         )
+        if ext_cache_keys:
+            def _touch_ext_leck() -> None:
+                for ckey in ext_cache_keys.values():
+                    self.cache.check_leck_bundle_installed(ckey)
+
+            await asyncio.to_thread(_touch_ext_leck)
         replay_wall_t0 = time.time()
         leck_out = await self.leck.verify_submission(
             kind=lease.kind.value,
@@ -1518,18 +1597,25 @@ class WorkerAgent:
                 else:
                     remote_queries.append(CacheKeyQuery(module=mod, cache_key=ckey, kind=ArtifactKind.OLEAN))
 
-        def _install_and_mark_leck(ckey: str, bundle_bytes: bytes) -> bool:
-            installed = install_leck_bundle_manifest(leck_store_dir, bundle_bytes)
+        def _install_and_mark_leck_file(ckey: str, leck_path: Path, *, bundle_bytes: int | None = None) -> bool:
+            try:
+                sz = int(bundle_bytes) if bundle_bytes is not None else leck_path.stat().st_size
+            except OSError:
+                return False
+            if install_leck_bundle_manifest is not _DEFAULT_INSTALL_LECK_BUNDLE_MANIFEST:
+                try:
+                    installed = install_leck_bundle_manifest(leck_store_dir, leck_path.read_bytes())
+                except OSError:
+                    return False
+            else:
+                installed = install_leck_bundle_manifest_from_file(leck_store_dir, leck_path)
             if installed is None:
                 return False
-            self.cache.mark_leck_bundle_installed(ckey, installed, bundle_bytes=len(bundle_bytes))
+            self.cache.mark_leck_bundle_installed(ckey, installed, bundle_bytes=sz)
             return True
 
         def _install_local_leck_file(ckey: str, leck_path: Path) -> bool:
-            try:
-                return _install_and_mark_leck(ckey, leck_path.read_bytes())
-            except OSError:
-                return False
+            return _install_and_mark_leck_file(ckey, leck_path)
 
         downloaded_sources: set[str] = set()
         source_mismatch_err: str | None = None
@@ -1580,6 +1666,9 @@ class WorkerAgent:
                     cg_resp.raise_for_status()
                     cg = CacheGetResponse.model_validate(cg_resp.json())
 
+                    dl_dir = out_root.parent / "_dl"
+                    dl_dir.mkdir(parents=True, exist_ok=True)
+
                     async def _fetch_grant(grant: Any) -> None:
                         if cancel_event.is_set():
                             return
@@ -1595,40 +1684,49 @@ class WorkerAgent:
                         async with dl_sem:
                             if cancel_event.is_set():
                                 return
-                            data = await self._download_bytes(
-                                grant.url, client=ext_client, category=grant.kind.value
-                            )
-                            if cancel_event.is_set():
-                                return
-                            actual_sha: str | None = None
-                            if grant.sha256:
-                                actual_sha = await asyncio.to_thread(sha256_bytes, data)
-                                if actual_sha != grant.sha256:
-                                    return
-                            if grant.kind == ArtifactKind.LECK_RECORD:
-                                if not is_statement:
-                                    # Unpack directly into cache/leck/{objects,records} + installed marker;
-                                    # do NOT keep a duplicate .leck.tar.gz copy in cache/olean/ (OSS already stores it).
-                                    await asyncio.to_thread(_install_and_mark_leck, grant.cache_key, data)
-                                return
-                            if grant.kind == ArtifactKind.OLEAN and actual_sha is None:
-                                actual_sha = await asyncio.to_thread(sha256_bytes, data)
-                            stored = await asyncio.to_thread(self.cache.put_bytes, grant.kind, grant.cache_key, data)
-                            if grant.kind == ArtifactKind.OLEAN and actual_sha is not None:
-                                await asyncio.to_thread(
-                                    self.cache.put_olean_sha256, grant.cache_key, actual_sha, len(data)
+                            tmp_dl = dl_dir / f"{grant.cache_key}.{grant.kind.value}.{time.monotonic_ns()}.tmp"
+                            try:
+                                dl_size, actual_sha = await self._download_to_file(
+                                    grant.url,
+                                    tmp_dl,
+                                    client=ext_client,
+                                    category=grant.kind.value,
                                 )
-                            mod = ckey_to_mod.get(grant.cache_key)
-                            if mod and grant.kind == ArtifactKind.OLEAN:
-                                rel = relpath_from_module(mod).removeprefix("lean/")
-                                out_olean = out_root / Path(rel).with_suffix(".olean")
-                                await asyncio.to_thread(self.cache.link_or_copy, stored, out_olean)
-                                if precomputed_olean_digests is not None and actual_sha is not None:
-                                    digest_rec = OleanPartDigest.from_path(out_olean, actual_sha)
-                                    if digest_rec is not None:
-                                        precomputed_olean_digests[str(out_olean)] = digest_rec
-                                cached_ext_modules.add(mod)
-                                metrics.cache_hits += 1
+                                if cancel_event.is_set():
+                                    return
+                                if grant.sha256 and actual_sha != grant.sha256:
+                                    return
+                                if grant.kind == ArtifactKind.LECK_RECORD:
+                                    if not is_statement:
+                                        # Stream-unpack directly into cache/leck/{objects,records} + installed marker;
+                                        # O(1) RAM and no duplicate .leck.tar.gz retained in cache/olean/.
+                                        await asyncio.to_thread(
+                                            _install_and_mark_leck_file,
+                                            grant.cache_key,
+                                            tmp_dl,
+                                            bundle_bytes=dl_size,
+                                        )
+                                    return
+                                stored = await asyncio.to_thread(
+                                    self.cache.put_from_file, grant.kind, grant.cache_key, tmp_dl
+                                )
+                                if grant.kind == ArtifactKind.OLEAN:
+                                    await asyncio.to_thread(
+                                        self.cache.put_olean_sha256, grant.cache_key, actual_sha, dl_size
+                                    )
+                                mod = ckey_to_mod.get(grant.cache_key)
+                                if mod and grant.kind == ArtifactKind.OLEAN:
+                                    rel = relpath_from_module(mod).removeprefix("lean/")
+                                    out_olean = out_root / Path(rel).with_suffix(".olean")
+                                    await asyncio.to_thread(self.cache.link_or_copy, stored, out_olean)
+                                    if precomputed_olean_digests is not None:
+                                        digest_rec = OleanPartDigest.from_path(out_olean, actual_sha)
+                                        if digest_rec is not None:
+                                            precomputed_olean_digests[str(out_olean)] = digest_rec
+                                    cached_ext_modules.add(mod)
+                                    metrics.cache_hits += 1
+                            finally:
+                                tmp_dl.unlink(missing_ok=True)
 
                     if cg.grants:
                         await asyncio.gather(*(_fetch_grant(g) for g in cg.grants))
@@ -2369,6 +2467,52 @@ class WorkerAgent:
         if category and not (rel is not None and "__repo_source__" in rel):
             self._oss_traffic.record_get(category, len(resp.content))
         return resp.content
+
+    async def _download_to_file(
+        self,
+        url: str,
+        dst_path: Path,
+        *,
+        client: httpx2.AsyncClient | None = None,
+        category: str | None = None,
+    ) -> tuple[int, str]:
+        """Stream an HTTP GET directly to `dst_path` with on-the-fly SHA-256 (O(1) RAM)."""
+        # Preserve compatibility with tests that monkeypatch `_download_bytes` directly
+        if getattr(self._download_bytes, "__func__", None) is not WorkerAgent._download_bytes:
+            raw = await self._download_bytes(url, client=client, category=category)
+            await asyncio.to_thread(dst_path.write_bytes, raw)
+            return len(raw), await asyncio.to_thread(sha256_bytes, raw)
+
+        rel = self._master_relative_storage_path(url)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256()
+        total_bytes = 0
+
+        async def _stream_with(http_client: httpx2.AsyncClient, target: str) -> None:
+            nonlocal total_bytes
+            with dst_path.open("wb") as fh:
+                async with http_client.stream("GET", target) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        total_bytes += len(chunk)
+                        h.update(chunk)
+                        await asyncio.to_thread(fh.write, chunk)
+
+        if rel is not None:
+            await _stream_with(self._client, rel)
+        else:
+            target_url = self._rewrite_oss_url(url)
+            if client is not None:
+                await _stream_with(client, target_url)
+            else:
+                async with self._make_external_http_client(timeout_s=300.0) as ext:
+                    await _stream_with(ext, target_url)
+
+        if category and not (rel is not None and "__repo_source__" in rel):
+            self._oss_traffic.record_get(category, total_bytes)
+        return total_bytes, h.hexdigest()
 
     async def _upload_cache_grants(
         self,

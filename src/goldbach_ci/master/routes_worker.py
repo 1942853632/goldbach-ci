@@ -192,13 +192,26 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         grants = []
         missing_modules: list[str] = []
         seen_missing: set[str] = set()
+        want_opportunistic_leck = (
+            cfg.cache.remote_sync
+            and claims.trust == TrustLevel.TRUSTED
+            and row["kind"] != JobKind.CHECK_STATEMENT.value
+        )
+
+        lookup_pairs: list[tuple[str, ArtifactKind]] = []
+        if cfg.cache.remote_sync:
+            for item in req.items:
+                if item.kind in (ArtifactKind.LECK_RECORD, ArtifactKind.LECK_OBJECT) and claims.trust != TrustLevel.TRUSTED:
+                    continue
+                lookup_pairs.append((item.cache_key, item.kind))
+                if item.kind == ArtifactKind.OLEAN and want_opportunistic_leck:
+                    lookup_pairs.append((item.cache_key, ArtifactKind.LECK_RECORD))
+        cached_map = await asyncio.to_thread(master_store.lookup_cache_objects, lookup_pairs) if lookup_pairs else {}
+
         for item in req.items:
             if item.kind in (ArtifactKind.LECK_RECORD, ArtifactKind.LECK_OBJECT) and claims.trust != TrustLevel.TRUSTED:
                 continue
-            if cfg.cache.remote_sync:
-                cached = master_store.lookup_cache_object(item.cache_key, item.kind)
-            else:
-                cached = None
+            cached = cached_map.get((item.cache_key, item.kind))
             if cached is not None:
                 grants.append(
                     master_storage.presign_get(
@@ -212,13 +225,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 )
                 # Opportunistically attach paired Leck replay bundle right next to .olean for trusted workers
                 # (skip for check_statement jobs which only run `leck goal` and never replay proof records)
-                if (
-                    item.kind == ArtifactKind.OLEAN
-                    and cfg.cache.remote_sync
-                    and claims.trust == TrustLevel.TRUSTED
-                    and row["kind"] != JobKind.CHECK_STATEMENT.value
-                ):
-                    leck_cached = master_store.lookup_cache_object(item.cache_key, ArtifactKind.LECK_RECORD)
+                if item.kind == ArtifactKind.OLEAN and want_opportunistic_leck:
+                    leck_cached = cached_map.get((item.cache_key, ArtifactKind.LECK_RECORD))
                     if leck_cached is not None:
                         grants.append(
                             master_storage.presign_get(
@@ -238,8 +246,13 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         expected_hashes: dict[str, str] = json.loads(row.get("external_sources_sha256_json") or "{}")
         missing_sources: list[SourceGrant] = []
         exp = int(time.time()) + cfg.storage.presign_ttl_seconds
+        sources_map = (
+            await asyncio.to_thread(master_repo.read_modules_sources, missing_modules, commit_sha=job_sha)
+            if missing_modules
+            else {}
+        )
         for mod in missing_modules:
-            src = master_repo.read_module_source(mod, commit_sha=job_sha)
+            src = sources_map.get(mod)
             if src is None:
                 LOG.warning("Pinned source unavailable for job %s module %s at commit %s", job_id, mod, job_sha)
                 continue
@@ -405,6 +418,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
 
         is_conflict_job = row.get("archive_status") == ArchiveStatus.CONFLICT.value
         conflict_delete_keys: list[str] = []
+        to_register: list[dict[str, Any]] = []
         results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))
         for item, mod_name, skey, ok in results:
             if not ok:
@@ -416,16 +430,24 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 conflict_delete_keys.append(skey)
                 master_store.record_cache_eviction(item.cache_key, item.kind.value, reason="conflict_late_upload")
                 continue
-            master_store.register_cache_object(
-                cache_key=item.cache_key,
-                kind=item.kind,
-                module=mod_name,
-                base_snapshot_id=snap_id,
-                storage_key=skey,
-                size_bytes=item.size_bytes,
-                sha256=item.sha256,
+            to_register.append(
+                {
+                    "cache_key": item.cache_key,
+                    "kind": item.kind,
+                    "module": mod_name,
+                    "base_snapshot_id": snap_id,
+                    "storage_key": skey,
+                    "size_bytes": item.size_bytes,
+                    "sha256": item.sha256,
+                }
             )
-            registered += 1
+        if to_register:
+            if hasattr(master_store, "register_cache_objects"):
+                await asyncio.to_thread(master_store.register_cache_objects, to_register)
+            else:
+                for rec in to_register:
+                    master_store.register_cache_object(**rec)
+            registered = len(to_register)
         if conflict_delete_keys:
             async def _del_late(skey: str) -> None:
                 async with sem:
@@ -464,10 +486,10 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             rest = key.removeprefix("__repo_source__/")
             if "/" in rest:
                 commit_sha, mod = rest.split("/", 1)
-                src = master_repo.read_module_source(mod, commit_sha=commit_sha)
+                src = await asyncio.to_thread(master_repo.read_module_source, mod, commit_sha=commit_sha)
             else:
                 mod = rest
-                src = master_repo.read_module_source(mod)
+                src = await asyncio.to_thread(master_repo.read_module_source, mod)
             if src is None:
                 raise HTTPException(status_code=404, detail={"code": "source_not_found", "message": f"missing {rest}"})
             return Response(content=src[1], media_type="text/plain; charset=utf-8")

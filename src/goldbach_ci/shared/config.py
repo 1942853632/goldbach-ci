@@ -24,7 +24,7 @@ class StorageConfig(BaseModel):
     oss_use_ecs_role: bool = False
     oss_access_key_id: str = ""
     oss_access_key_secret: str = ""
-    presign_ttl_seconds: int = 1800
+    presign_ttl_seconds: int = 7200
 
 
 class CacheConfig(BaseModel):
@@ -144,7 +144,7 @@ class MasterConfig(BaseModel):
             "grh": ResourceLimits(
                 cpus=8.0,
                 memory_mb=49152,
-                cache_fetch_timeout_s=900,
+                cache_fetch_timeout_s=1800,
                 dep_compile_timeout_s=3600,
                 compile_timeout_s=3600,
                 replay_timeout_s=4500,

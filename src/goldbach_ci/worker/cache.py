@@ -74,6 +74,7 @@ class SharedLocalCache:
         self.leck_staging_dir = self.leck_dir / "staging"
         self.leck_locks_dir = self.leck_dir / "locks"
         self.pending_upload_dir = self.root / ".pending_upload"
+        self.active_leck_dir = self.root / ".active_leck"
         self.max_bytes = int(max(0.5, max_gb) * _GIB)
         self.low_watermark_ratio = min(0.98, max(0.5, float(low_watermark_ratio)))
         self.min_free_bytes = int(max(0.0, min_free_gb) * _GIB)
@@ -91,6 +92,7 @@ class SharedLocalCache:
             self.leck_objects_dir,
             self.leck_installed_dir,
             self.pending_upload_dir,
+            self.active_leck_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -339,6 +341,83 @@ class SharedLocalCache:
                 pinned_leck_rels.add(f"objects/{ckey}")
         return pinned_olean_names, pinned_leck_rels
 
+    def active_leck_pin_path(self, job_id: str) -> Path:
+        safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in job_id)[:96] or "job"
+        return self.active_leck_dir / f"{safe}.json"
+
+    def pin_active_job_leck(self, job_id: str, cache_keys: Sequence[str]) -> Path | None:
+        """Pin external dependency Leck files needed by an in-flight job until `leck match` finishes."""
+        leck_rels: set[str] = set()
+        for ckey in dict.fromkeys(cache_keys):
+            inst = self.leck_installed_marker_path(ckey)
+            if not inst.is_file() or inst.is_symlink():
+                continue
+            try:
+                idata = json.loads(inst.read_text(encoding="utf-8"))
+                for rel in idata.get("files") or ():
+                    if isinstance(rel, str) and "/" in rel and ".." not in rel.split("/"):
+                        leck_rels.add(rel)
+            except Exception:
+                continue
+        if not leck_rels:
+            return None
+        self.active_leck_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.active_leck_pin_path(job_id)
+        payload = json.dumps(
+            {
+                "job_id": job_id,
+                "pid": os.getpid(),
+                "created_at": time.time(),
+                "leck_files": sorted(leck_rels),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.active_leck_dir, prefix=".active-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            if os.name == "posix":
+                os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, dst)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        return dst
+
+    def unpin_active_job_leck(self, job_id: str) -> None:
+        """Release active-job Leck pin marker once the job exits."""
+        try:
+            self.active_leck_pin_path(job_id).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _collect_active_job_leck_paths(self, now: float) -> set[str]:
+        """Return `leck/{records,objects}` relpaths pinned by currently active local jobs."""
+        pinned: set[str] = set()
+        if not self.active_leck_dir.is_dir():
+            return pinned
+        for marker in self.active_leck_dir.iterdir():
+            if not marker.is_file() or marker.name.startswith(".") or not marker.name.endswith(".json"):
+                continue
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except Exception:
+                marker.unlink(missing_ok=True)
+                continue
+            if not isinstance(data, dict):
+                marker.unlink(missing_ok=True)
+                continue
+            pid = int(data.get("pid") or 0)
+            created_at = float(data.get("created_at") or 0.0)
+            age_s = max(0.0, now - created_at) if created_at > 0 else self.pending_upload_max_ttl_s
+            if age_s >= self.pending_upload_max_ttl_s or not _pid_alive(pid):
+                marker.unlink(missing_ok=True)
+                continue
+            for rel in data.get("leck_files") or ():
+                if isinstance(rel, str) and "/" in rel and ".." not in rel.split("/"):
+                    pinned.add(rel)
+        return pinned
+
     def mark_leck_bundle_installed(
         self, cache_key: str, rel_files: Sequence[str], *, bundle_bytes: int | None = None
     ) -> Path:
@@ -412,9 +491,9 @@ class SharedLocalCache:
         return self.check_leck_bundle_installed(cache_key)[0]
 
     @contextmanager
-    def _try_prune_lock(self):
-        """Acquire a non-blocking cross-process prune lock so concurrent workers don't stampede."""
-        if not self._inproc_prune_lock.acquire(blocking=False):
+    def _prune_lock(self, *, blocking: bool = False):
+        """Acquire the cross-process cache maintenance lock (`.prune.lock`)."""
+        if not self._inproc_prune_lock.acquire(blocking=blocking):
             yield False
             return
         fh = None
@@ -422,8 +501,9 @@ class SharedLocalCache:
             if _fcntl is not None:
                 lock_path = self.root / ".prune.lock"
                 fh = lock_path.open("a+b")
+                flags = _fcntl.LOCK_EX if blocking else (_fcntl.LOCK_EX | _fcntl.LOCK_NB)
                 try:
-                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    _fcntl.flock(fh.fileno(), flags)
                 except BlockingIOError:
                     yield False
                     return
@@ -440,6 +520,12 @@ class SharedLocalCache:
                 except OSError:
                     pass
             self._inproc_prune_lock.release()
+
+    @contextmanager
+    def _try_prune_lock(self):
+        """Acquire a non-blocking cross-process prune lock so concurrent workers don't stampede."""
+        with self._prune_lock(blocking=False) as acquired:
+            yield acquired
 
     def _collect_installed_leck_index(self) -> tuple[dict[str, set[Path]], int]:
         """Scan `leck/installed/*.json`, remove broken markers, and map relpath -> marker paths."""
@@ -576,6 +662,7 @@ class SharedLocalCache:
             now = time.time()
             evicted = 0
             pinned_olean_names, pinned_leck_rels = self._collect_pinned_upload_paths(now)
+            pinned_leck_rels |= self._collect_active_job_leck_paths(now)
 
             ran_ephemeral = False
             if force_ephemeral or self._should_run_ephemeral_sweep(now):
@@ -644,11 +731,12 @@ class SharedLocalCache:
             #   priority than raw `.olean` so previously verified modules keep their Leck replay cache!).
             # - Normal `.olean`: 1.0x (weighted by age_s * size_mib).
             protected_candidates: list[tuple[float, int, Path, str | None]] = []
+            protected_inflight_leck: list[tuple[float, int, Path, str | None]] = []
             eligible_candidates: list[tuple[float, int, Path, str | None]] = []
             unreferenced_grace_s = max(self.unreferenced_leck_grace_s, self.protect_age_s * 2.0)
 
             for mtime_ns, size, p, leck_rel in entries:
-                # Never evict artifacts waiting to be confirmed uploaded to OSS!
+                # Never evict artifacts waiting to be confirmed uploaded to OSS or pinned by active jobs!
                 if leck_rel is None and p.name in pinned_olean_names:
                     continue
                 if leck_rel is not None and leck_rel in pinned_leck_rels:
@@ -669,7 +757,9 @@ class SharedLocalCache:
                     tier_mult = 1.0
                 score = age_s * size_mib * tier_mult
                 item = (score, size, p, leck_rel)
-                if age_s < self.protect_age_s or in_flight_unreferenced_leck:
+                if in_flight_unreferenced_leck:
+                    protected_inflight_leck.append(item)
+                elif age_s < self.protect_age_s:
                     protected_candidates.append(item)
                 else:
                     eligible_candidates.append(item)
@@ -705,10 +795,14 @@ class SharedLocalCache:
 
             _evict_from(eligible_candidates)
 
-            # Emergency pass: only touch hot (< protect_age_s) files if whole-disk free space is still critical
+            # Emergency pass: touch hot (< protect_age_s) files first, keeping in-flight unreferenced
+            # Leck blobs from active `leck match` runs as the absolute last resort.
             if disk_deficit > 0 and total > target_bytes and protected_candidates:
                 protected_candidates.sort(key=lambda x: x[0], reverse=True)
                 _evict_from(protected_candidates)
+            if disk_deficit > 0 and total > target_bytes and protected_inflight_leck:
+                protected_inflight_leck.sort(key=lambda x: x[0], reverse=True)
+                _evict_from(protected_inflight_leck)
 
             return evicted
 
@@ -750,6 +844,10 @@ class SharedLocalCache:
         if not unique_keys:
             return 0
 
+        with self._prune_lock(blocking=True):
+            return self._evict_keys_locked(unique_keys)
+
+    def _evict_keys_locked(self, unique_keys: list[str]) -> int:
         removed = 0
         candidate_leck_rels: set[str] = set()
         for ckey in unique_keys:

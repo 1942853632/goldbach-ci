@@ -46,8 +46,8 @@ fsize_mb = 1024
 [tiers.grh]
 cpus = 16
 memory_mb = 65536
-# GRH 档位对齐现网 16C/64G 与 90m 冷依赖 / 180m 源码编译 / 180m 内核复核 / 2m 题面核验 / 480m(8h) 总硬限
-cache_fetch_timeout_s = 300
+# GRH 档位对齐现网 16C/64G 与 30m 缓存拉取 / 90m 冷依赖 / 180m 源码编译 / 180m 内核复核 / 2m 题面核验 / 480m(8h) 总硬限
+cache_fetch_timeout_s = 1800
 dep_compile_timeout_s = 5400
 compile_timeout_s = 10800
 replay_timeout_s = 10800
@@ -62,7 +62,7 @@ oss_region = "cn-hangzhou"
 # 主 CI 位于校园网/非阿里云机房，默认走公网 Endpoint；仅在阿里云杭州同地域 ECS 时改为 https://oss-cn-hangzhou-internal.aliyuncs.com
 oss_endpoint = "https://oss-cn-hangzhou.aliyuncs.com"
 oss_prefix = "maintenance/goldbach-main/ci-v4"
-presign_ttl_seconds = 1800
+presign_ttl_seconds = 7200
 
 [cache]
 remote_sync = true

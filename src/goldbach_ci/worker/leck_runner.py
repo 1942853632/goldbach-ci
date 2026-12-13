@@ -702,6 +702,133 @@ def install_leck_bundle_manifest(leck_store_dir: Path, bundle_bytes: bytes) -> l
     return installed_relpaths
 
 
+def install_leck_bundle_manifest_from_file(leck_store_dir: Path, bundle_path: Path) -> list[str] | None:
+    """Stream-install a trusted `.leck.tar.gz` file into local Leck store with O(1) RAM.
+
+    Verifies every `objects/<sha>` digest on the fly in 1 MiB chunks before publishing
+    objects first and records second (preserving Leck's atomic visibility invariant).
+    """
+    records_dir, objects_dir = _ensure_leck_store_dirs(leck_store_dir)
+    staged_objects: list[tuple[Path, Path]] = []
+    staged_records: list[tuple[Path, Path]] = []
+    seen_objects: list[str] = []
+    seen_records: list[str] = []
+
+    def _repair_existing_target(target: Path) -> None:
+        if os.name == "posix":
+            try:
+                st = target.stat()
+                if (st.st_mode & 0o444) != 0o444:
+                    os.chmod(target, 0o644)
+            except OSError:
+                pass
+        try:
+            os.utime(target, None)
+        except OSError:
+            pass
+
+    def _cleanup_staged() -> None:
+        for tmp_p, _ in (*staged_objects, *staged_records):
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    try:
+        with tarfile.open(bundle_path, mode="r:gz") as tf:
+            for member in tf:
+                if not member.isfile() or member.issym() or member.islnk():
+                    _cleanup_staged()
+                    return None
+                parts = member.name.replace("\\", "/").lstrip("./").split("/")
+                if len(parts) != 2:
+                    _cleanup_staged()
+                    return None
+                kind_dir, fname = parts
+                if kind_dir == "objects" and _HEX64_RE.fullmatch(fname):
+                    dst_dir = objects_dir
+                    is_obj = True
+                elif kind_dir == "records" and fname.endswith(".leck") and _HEX64_RE.fullmatch(fname[:-5]):
+                    dst_dir = records_dir
+                    is_obj = False
+                else:
+                    _cleanup_staged()
+                    return None
+
+                f = tf.extractfile(member)
+                if f is None:
+                    _cleanup_staged()
+                    return None
+
+                target = dst_dir / fname
+                rel = f"{kind_dir}/{fname}"
+                if is_obj:
+                    seen_objects.append(rel)
+                else:
+                    seen_records.append(rel)
+
+                if target.is_file():
+                    if is_obj:
+                        h = hashlib.sha256()
+                        while True:
+                            chunk = f.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                        if h.hexdigest() != fname:
+                            _cleanup_staged()
+                            return None
+                    _repair_existing_target(target)
+                    continue
+
+                fd, tmp_name = tempfile.mkstemp(dir=dst_dir, prefix=".install-")
+                tmp_path = Path(tmp_name)
+                try:
+                    h = hashlib.sha256() if is_obj else None
+                    with os.fdopen(fd, "wb") as out_fh:
+                        while True:
+                            chunk = f.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            if h is not None:
+                                h.update(chunk)
+                            out_fh.write(chunk)
+                    if h is not None and h.hexdigest() != fname:
+                        tmp_path.unlink(missing_ok=True)
+                        _cleanup_staged()
+                        return None
+                    try:
+                        os.chmod(tmp_path, 0o644)
+                    except OSError:
+                        pass
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                if is_obj:
+                    staged_objects.append((tmp_path, target))
+                else:
+                    staged_records.append((tmp_path, target))
+    except (tarfile.TarError, OSError):
+        _cleanup_staged()
+        return None
+
+    if not seen_objects or not seen_records:
+        _cleanup_staged()
+        return None
+
+    try:
+        # Publish objects first, then records (Leck atomic visibility invariant)
+        for tmp_p, target in staged_objects:
+            os.replace(tmp_p, target)
+        for tmp_p, target in staged_records:
+            os.replace(tmp_p, target)
+    except BaseException:
+        _cleanup_staged()
+        raise
+
+    return [*seen_objects, *seen_records]
+
+
 def install_leck_bundle(leck_store_dir: Path, bundle_bytes: bytes) -> bool:
     """Install a trusted .leck.tar.gz bundle (records/<k>.leck + objects/<sha>) into local Leck store."""
     return install_leck_bundle_manifest(leck_store_dir, bundle_bytes) is not None

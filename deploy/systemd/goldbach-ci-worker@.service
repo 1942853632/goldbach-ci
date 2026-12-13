@@ -11,9 +11,9 @@ ExecStart=/opt/goldbach-ci-v4/.venv/bin/goldbach-ci worker run --config /etc/gol
 Restart=always
 RestartSec=5
 OOMScoreAdjust=-500
-# 平滑重启：收到 SIGTERM 停止领新单，等手头证明跑完上报后再退出（5h 覆盖 270m 单任务上限）
+# 平滑重启：收到 SIGTERM 停止领新单，等手头证明跑完上报后再退出（17h 覆盖 16h 延时单 + 缓存上传）
 KillMode=process
-TimeoutStopSec=18000
+TimeoutStopSec=61200
 
 [Install]
 WantedBy=multi-user.target

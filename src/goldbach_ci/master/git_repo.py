@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -467,6 +468,80 @@ class ProofRepoManager:
         except RuntimeError:
             return None
         return rel, raw, sha256_bytes(raw)
+
+    def read_modules_sources(
+        self,
+        modules: Sequence[str],
+        *,
+        commit_sha: str | None = None,
+    ) -> dict[str, tuple[str, bytes, str]]:
+        """Batch read authoritative .lean bytes for multiple modules via a single `git cat-file --batch`."""
+        unique = [m for m in dict.fromkeys(modules) if m]
+        if not unique:
+            return {}
+        out: dict[str, tuple[str, bytes, str]] = {}
+        if commit_sha is not None:
+            if not _HEX_SHA_RE.fullmatch(commit_sha):
+                return {}
+            with self._lock:
+                if commit_sha in self._static_history:
+                    hist = self._static_history[commit_sha]
+                    for mod in unique:
+                        raw = hist.get(mod)
+                        if raw is not None:
+                            out[mod] = (relpath_from_module(mod), raw, sha256_bytes(raw))
+                    return out
+                has_static = self._static_blobs is not None
+            if has_static or not (self.git_dir / "HEAD").is_file():
+                return {}
+            rev = commit_sha
+        else:
+            with self._lock:
+                if self._static_blobs is not None:
+                    for mod in unique:
+                        raw = self._static_blobs.get(mod)
+                        if raw is not None:
+                            out[mod] = (relpath_from_module(mod), raw, sha256_bytes(raw))
+                    return out
+                sha = self._snapshot.main_sha
+            if not sha or not (self.git_dir / "HEAD").is_file():
+                return {}
+            rev = sha
+
+        proc = subprocess.Popen(
+            ["git", "--git-dir", str(self.git_dir), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            for mod in unique:
+                rel = relpath_from_module(mod)
+                proc.stdin.write(f"{rev}:{rel}\n".encode())
+                proc.stdin.flush()
+                meta_line = proc.stdout.readline().split()
+                if len(meta_line) < 3 or meta_line[1] != b"blob":
+                    continue
+                size = int(meta_line[2])
+                raw = proc.stdout.read(size)
+                proc.stdout.read(1)  # trailing LF
+                if len(raw) == size:
+                    out[mod] = (rel, raw, sha256_bytes(raw))
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return out
 
     async def resolve_github_uid(self, username: str) -> int | None:
         clean = username.strip()

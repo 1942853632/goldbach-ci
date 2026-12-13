@@ -617,7 +617,14 @@ class MasterRuntime:
             return []
 
         max_bytes = self.cfg.cache.max_artifact_upload_mb * 1024 * 1024
-        grants: list[PresignedGrant] = []
+        lookup_pairs = [
+            (art.cache_key, art.kind)
+            for art in artifacts
+            if art.kind != ArtifactKind.BASE_SNAPSHOT
+        ]
+        existing_cache = self.store.lookup_cache_objects(lookup_pairs) if lookup_pairs else {}
+
+        to_grant: list[tuple[ArtifactDescriptor, str]] = []
         for art in artifacts:
             if art.kind != ArtifactKind.BASE_SNAPSHOT:
                 # Security boundary: only trusted workers may publish Leck replay records/objects
@@ -628,14 +635,24 @@ class MasterRuntime:
                     continue
                 if art.size_bytes > max_bytes:
                     continue
-                if self.store.lookup_cache_object(art.cache_key, art.kind) is not None:
+                if (art.cache_key, art.kind) in existing_cache:
                     continue
                 storage_key = self.cache_storage_key(art.kind, art.cache_key, art.module)
             else:
                 if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
                     continue
                 storage_key = f"snapshots/base/{art.cache_key}.tar.zst"
+            to_grant.append((art, storage_key))
 
+        # Scale upload presigned TTL up for multi-GiB batches so trailing PUTs never expire with HTTP 403
+        total_upload_bytes = sum(max(0, int(art.size_bytes)) for art, _ in to_grant)
+        upload_ttl = self.cfg.storage.presign_ttl_seconds
+        if total_upload_bytes > 4 * 1024**3:
+            estimated_ttl = int(total_upload_bytes / (20 * 1024 * 1024)) + 1800
+            upload_ttl = max(upload_ttl, min(14400, estimated_ttl))
+
+        grants: list[PresignedGrant] = []
+        for art, storage_key in to_grant:
             grants.append(
                 self.storage.presign_put(
                     storage_key,
@@ -644,7 +661,7 @@ class MasterRuntime:
                     size_bytes=art.size_bytes,
                     sha256=art.sha256,
                     md5_b64=art.md5_b64,
-                    ttl_s=self.cfg.storage.presign_ttl_seconds,
+                    ttl_s=upload_ttl,
                 )
             )
         return grants

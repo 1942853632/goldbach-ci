@@ -162,7 +162,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             if parsed.bundle_sha256 and actual_sha != parsed.bundle_sha256.lower():
                 return _err(422, "bundle_sha256_mismatch", f"expected {parsed.bundle_sha256}, got {actual_sha}")
 
-            guard = validate_bundle(
+            guard = await asyncio.to_thread(
+                validate_bundle,
                 raw_archive,
                 expected_module=parsed.module,
                 expected_entry_file=parsed.entry_file,

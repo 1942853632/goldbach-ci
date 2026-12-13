@@ -328,7 +328,7 @@ class SandboxRunner:
         on_stderr_line: Callable[[str], None] | None = None,
     ) -> ExecResult:
         observe_cpu = sandbox_cpu_observer.get()
-        self.ensure_pool_limits(limits)
+        await asyncio.to_thread(self.ensure_pool_limits, limits)
         full_cmd, unit = self.build_command(
             cmd,
             cwd=cwd,
@@ -442,12 +442,12 @@ class SandboxRunner:
 
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
-                    _terminate(proc.pid, unit)
+                    await asyncio.to_thread(_terminate, proc.pid, unit)
                     return
                 cur_deadline = deadline_fn() if deadline_fn is not None else deadline
                 if now_mono >= cur_deadline:
                     timed_out = True
-                    _terminate(proc.pid, unit)
+                    await asyncio.to_thread(_terminate, proc.pid, unit)
                     return
                 await asyncio.sleep(0.15)
 
