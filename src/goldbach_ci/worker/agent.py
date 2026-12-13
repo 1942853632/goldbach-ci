@@ -20,6 +20,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable
+from compression import zstd as _zstd
 from concurrent.futures import ThreadPoolExecutor
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -39,8 +40,11 @@ import goldbach_ci as _goldbach_ci_pkg
 from .. import __version__
 from ..shared.config import WorkerConfig
 from ..shared.hashing import (
+    ZSTD_MAGIC,
     OleanPartDigest,
+    compress_file_zstd,
     compute_cache_key,
+    decompress_zstd_bytes_if_needed,
     md5_b64_file,
     sha256_and_md5_b64_file,
     sha256_bytes,
@@ -938,6 +942,11 @@ class WorkerAgent:
                     for a in result_req.new_artifacts
                     if a.sha256
                 }
+                artifact_compressions = {
+                    (a.cache_key, a.kind): a.compression
+                    for a in result_req.new_artifacts
+                    if a.compression
+                }
                 try:
                     await self._upload_cache_grants(
                         job_id,
@@ -946,6 +955,7 @@ class WorkerAgent:
                         local_artifact_paths,
                         artifact_modules,
                         artifact_digests,
+                        artifact_compressions,
                     )
                 except Exception:
                     LOG.warning(
@@ -1392,7 +1402,12 @@ class WorkerAgent:
 
             def _publish_accepted_artifacts() -> list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]]:
                 published: list[tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]] = []
-                for mod, cm in sub_res.compiled.items():
+                olean_upload_dir = job_tmp / "_olean_upload"
+
+                def _stage_one_olean(
+                    item: tuple[str, Any],
+                ) -> tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor]:
+                    mod, cm = item
                     ckey = all_keys[mod]
                     pre_d = cm.olean_part_digests.get(str(cm.olean_path))
                     can_reuse = (
@@ -1409,21 +1424,32 @@ class WorkerAgent:
                     else:
                         sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
                     self.cache.put_olean_sha256(ckey, sha_hex, cm.olean_bytes, md5_b64=md5_b64)
-                    published.append(
-                        (
-                            (ckey, ArtifactKind.OLEAN),
-                            cached_p,
-                            ArtifactDescriptor(
-                                cache_key=ckey,
-                                module=mod,
-                                kind=ArtifactKind.OLEAN,
-                                size_bytes=cm.olean_bytes,
-                                sha256=sha_hex,
-                                md5_b64=md5_b64,
-                                is_dep_rebuild=False,
-                            ),
-                        )
+                    up_path, up_size, up_sha, up_md5, up_comp = self._stage_olean_for_upload(
+                        cached_p, ckey, cm.olean_bytes, sha_hex, md5_b64, olean_upload_dir
                     )
+                    return (
+                        (ckey, ArtifactKind.OLEAN),
+                        up_path,
+                        ArtifactDescriptor(
+                            cache_key=ckey,
+                            module=mod,
+                            kind=ArtifactKind.OLEAN,
+                            size_bytes=up_size,
+                            sha256=up_sha,
+                            md5_b64=up_md5,
+                            is_dep_rebuild=False,
+                            compression=up_comp,
+                        ),
+                    )
+
+                compiled_items = list(sub_res.compiled.items())
+                if self.cfg.olean_zstd_level > 0 and len(compiled_items) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(compiled_items))) as pool:
+                        published.extend(pool.map(_stage_one_olean, compiled_items))
+                else:
+                    for item in compiled_items:
+                        published.append(_stage_one_olean(item))
+
                 leck_upload_dir = job_tmp / "_leck_upload"
                 leck_upload_dir.mkdir(parents=True, exist_ok=True)
                 exact_leck_keys = leck_out.module_leck_keys or {}
@@ -1442,16 +1468,23 @@ class WorkerAgent:
                     item: tuple[str, str],
                 ) -> tuple[tuple[str, ArtifactKind], Path, ArtifactDescriptor] | None:
                     mod, ckey = item
-                    # Stage portable .leck.tar.gz inside job_tmp for OSS upload instead of permanently
+                    # Stage portable .leck.tar.{gz,zst} inside job_tmp for OSS upload instead of permanently
                     # duplicating the already-unpacked cache/leck/{objects,records} into cache/olean/.
                     # `shutil.rmtree(job_tmp)` in `finally:` reclaims the tarball automatically after upload.
-                    leck_dst = leck_upload_dir / f"{ckey}.leck.tar.gz"
+                    zstd_lvl = self.cfg.leck_zstd_level
+                    if zstd_lvl > 0:
+                        leck_dst = leck_upload_dir / f"{ckey}.leck.tar.zst"
+                        leck_comp = f"zstd:{zstd_lvl}"
+                    else:
+                        leck_dst = leck_upload_dir / f"{ckey}.leck.tar.gz"
+                        leck_comp = "gzip:1"
                     manifest: list[str] = []
                     size = export_module_leck_bundle_to_file(
                         leck_store,
                         mod,
                         leck_dst,
                         compresslevel=1,
+                        zstd_level=zstd_lvl,
                         out_manifest=manifest,
                         record_index=leck_record_index,
                         record_key=exact_leck_keys.get(mod),
@@ -1473,6 +1506,7 @@ class WorkerAgent:
                             sha256=sha_hex,
                             md5_b64=md5_b64,
                             is_dep_rebuild=(mod in lease.external_dag),
+                            compression=leck_comp,
                         ),
                     )
 
@@ -1686,6 +1720,38 @@ class WorkerAgent:
                                 return
                             tmp_dl = dl_dir / f"{grant.cache_key}.{grant.kind.value}.{time.monotonic_ns()}.tmp"
                             try:
+                                if grant.kind == ArtifactKind.OLEAN:
+                                    expect_zstd = str(getattr(grant, "compression", "") or "").startswith("zstd")
+                                    dl_size, wire_sha, raw_size, raw_sha = await self._download_olean_to_file(
+                                        grant.url,
+                                        tmp_dl,
+                                        expect_zstd=expect_zstd,
+                                        client=ext_client,
+                                        category=grant.kind.value,
+                                    )
+                                    if cancel_event.is_set():
+                                        return
+                                    if grant.sha256 and wire_sha != grant.sha256:
+                                        return
+                                    stored = await asyncio.to_thread(
+                                        self.cache.put_from_file, grant.kind, grant.cache_key, tmp_dl
+                                    )
+                                    await asyncio.to_thread(
+                                        self.cache.put_olean_sha256, grant.cache_key, raw_sha, raw_size
+                                    )
+                                    mod = ckey_to_mod.get(grant.cache_key)
+                                    if mod:
+                                        rel = relpath_from_module(mod).removeprefix("lean/")
+                                        out_olean = out_root / Path(rel).with_suffix(".olean")
+                                        await asyncio.to_thread(self.cache.link_or_copy, stored, out_olean)
+                                        if precomputed_olean_digests is not None:
+                                            digest_rec = OleanPartDigest.from_path(out_olean, raw_sha)
+                                            if digest_rec is not None:
+                                                precomputed_olean_digests[str(out_olean)] = digest_rec
+                                        cached_ext_modules.add(mod)
+                                        metrics.cache_hits += 1
+                                    return
+
                                 dl_size, actual_sha = await self._download_to_file(
                                     grant.url,
                                     tmp_dl,
@@ -1699,7 +1765,7 @@ class WorkerAgent:
                                 if grant.kind == ArtifactKind.LECK_RECORD:
                                     if not is_statement:
                                         # Stream-unpack directly into cache/leck/{objects,records} + installed marker;
-                                        # O(1) RAM and no duplicate .leck.tar.gz retained in cache/olean/.
+                                        # O(1) RAM and no duplicate .leck.tar.{gz,zst} retained in cache/olean/.
                                         await asyncio.to_thread(
                                             _install_and_mark_leck_file,
                                             grant.cache_key,
@@ -1707,24 +1773,9 @@ class WorkerAgent:
                                             bundle_bytes=dl_size,
                                         )
                                     return
-                                stored = await asyncio.to_thread(
+                                await asyncio.to_thread(
                                     self.cache.put_from_file, grant.kind, grant.cache_key, tmp_dl
                                 )
-                                if grant.kind == ArtifactKind.OLEAN:
-                                    await asyncio.to_thread(
-                                        self.cache.put_olean_sha256, grant.cache_key, actual_sha, dl_size
-                                    )
-                                mod = ckey_to_mod.get(grant.cache_key)
-                                if mod and grant.kind == ArtifactKind.OLEAN:
-                                    rel = relpath_from_module(mod).removeprefix("lean/")
-                                    out_olean = out_root / Path(rel).with_suffix(".olean")
-                                    await asyncio.to_thread(self.cache.link_or_copy, stored, out_olean)
-                                    if precomputed_olean_digests is not None:
-                                        digest_rec = OleanPartDigest.from_path(out_olean, actual_sha)
-                                        if digest_rec is not None:
-                                            precomputed_olean_digests[str(out_olean)] = digest_rec
-                                    cached_ext_modules.add(mod)
-                                    metrics.cache_hits += 1
                             finally:
                                 tmp_dl.unlink(missing_ok=True)
 
@@ -1923,6 +1974,7 @@ class WorkerAgent:
 
         def _publish_dep_artifacts() -> list[tuple[str, Path, ArtifactDescriptor]]:
             published: list[tuple[str, Path, ArtifactDescriptor]] = []
+            olean_upload_dir = out_root.parent / "_olean_upload"
             for mod, cm in dep_res.compiled.items():
                 if precomputed_olean_digests is not None:
                     precomputed_olean_digests.update(cm.olean_part_digests)
@@ -1942,18 +1994,22 @@ class WorkerAgent:
                 else:
                     sha_hex, md5_b64 = sha256_and_md5_b64_file(cached_p)
                 self.cache.put_olean_sha256(ckey, sha_hex, cm.olean_bytes, md5_b64=md5_b64)
+                up_path, up_size, up_sha, up_md5, up_comp = self._stage_olean_for_upload(
+                    cached_p, ckey, cm.olean_bytes, sha_hex, md5_b64, olean_upload_dir
+                )
                 published.append(
                     (
                         ckey,
-                        cached_p,
+                        up_path,
                         ArtifactDescriptor(
                             cache_key=ckey,
                             module=mod,
                             kind=ArtifactKind.OLEAN,
-                            size_bytes=cm.olean_bytes,
-                            sha256=sha_hex,
-                            md5_b64=md5_b64,
+                            size_bytes=up_size,
+                            sha256=up_sha,
+                            md5_b64=up_md5,
                             is_dep_rebuild=True,
+                            compression=up_comp,
                         ),
                     )
                 )
@@ -2197,6 +2253,12 @@ class WorkerAgent:
                     cg = CacheGetResponse.model_validate(cg_resp.json())
                     for g in cg.grants:
                         data = await self._download_bytes(g.url, category=g.kind.value)
+                        if g.kind == ArtifactKind.OLEAN:
+                            expect_zstd = (
+                                str(getattr(g, "compression", "") or "").startswith("zstd")
+                                or urlsplit(g.url).path.endswith(".zst")
+                            )
+                            data = decompress_zstd_bytes_if_needed(data, expect_zstd=expect_zstd)
                         self.cache.put_bytes(g.kind, g.cache_key, data)
                         if g.cache_key in ckey_to_mod:
                             cached_mods.add(ckey_to_mod[g.cache_key])
@@ -2514,6 +2576,125 @@ class WorkerAgent:
             self._oss_traffic.record_get(category, total_bytes)
         return total_bytes, h.hexdigest()
 
+    def _stage_olean_for_upload(
+        self,
+        cached_path: Path,
+        cache_key: str,
+        raw_size: int,
+        raw_sha: str,
+        raw_md5_b64: str | None,
+        upload_dir: Path,
+    ) -> tuple[Path, int, str, str | None, str]:
+        """Optionally compress `.olean` to `.olean.zst` in `upload_dir` while keeping local cache uncompressed."""
+        level = self.cfg.olean_zstd_level
+        if level <= 0:
+            return cached_path, raw_size, raw_sha, raw_md5_b64, ""
+        zst_dst = upload_dir / f"{cache_key}.olean.zst"
+        zst_size, zst_sha, zst_md5 = compress_file_zstd(cached_path, zst_dst, level=level)
+        return zst_dst, zst_size, zst_sha, zst_md5, f"zstd:{level}"
+
+    async def _download_olean_to_file(
+        self,
+        url: str,
+        dst_path: Path,
+        *,
+        expect_zstd: bool = False,
+        client: httpx2.AsyncClient | None = None,
+        category: str | None = None,
+    ) -> tuple[int, str, int, str]:
+        """Stream an `.olean` or `.olean.zst` GET to uncompressed `dst_path` in O(1) RAM.
+
+        Computes both `(wire_size, wire_sha256)` (matching OSS/grant) and `(raw_size, raw_sha256)`
+        (matching the uncompressed `.olean` for `leck match` and local sidecar digests) in a single pass.
+        """
+        url_is_zstd = expect_zstd or urlsplit(url).path.endswith(".zst")
+
+        # Preserve compatibility with tests that monkeypatch `_download_bytes` directly
+        if getattr(self._download_bytes, "__func__", None) is not WorkerAgent._download_bytes:
+            wire_bytes = await self._download_bytes(url, client=client, category=category)
+            wire_sha = await asyncio.to_thread(sha256_bytes, wire_bytes)
+            is_zstd = url_is_zstd or wire_bytes.startswith(ZSTD_MAGIC)
+            if is_zstd:
+                raw_bytes = await asyncio.to_thread(_zstd.decompress, wire_bytes)
+                raw_sha = await asyncio.to_thread(sha256_bytes, raw_bytes)
+            else:
+                raw_bytes = wire_bytes
+                raw_sha = wire_sha
+            await asyncio.to_thread(dst_path.write_bytes, raw_bytes)
+            return len(wire_bytes), wire_sha, len(raw_bytes), raw_sha
+
+        rel = self._master_relative_storage_path(url)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        wire_h = hashlib.sha256()
+        raw_h = hashlib.sha256()
+        wire_bytes_n = 0
+        raw_bytes_n = 0
+        detected_zstd: bool | None = True if url_is_zstd else None
+        decomp: _zstd.ZstdDecompressor | None = _zstd.ZstdDecompressor() if url_is_zstd else None
+        magic_buf = bytearray()
+
+        def _write_payload(fh: Any, data: bytes) -> None:
+            nonlocal raw_bytes_n
+            if detected_zstd:
+                assert decomp is not None
+                out = decomp.decompress(data)
+                if out:
+                    raw_bytes_n += len(out)
+                    raw_h.update(out)
+                    fh.write(out)
+            else:
+                raw_bytes_n += len(data)
+                fh.write(data)
+
+        def _process_chunk(fh: Any, chunk: bytes) -> None:
+            nonlocal wire_bytes_n, detected_zstd, decomp
+            wire_bytes_n += len(chunk)
+            wire_h.update(chunk)
+            if detected_zstd is None:
+                magic_buf.extend(chunk)
+                if len(magic_buf) < len(ZSTD_MAGIC):
+                    return
+                detected_zstd = bytes(magic_buf[: len(ZSTD_MAGIC)]) == ZSTD_MAGIC
+                if detected_zstd:
+                    decomp = _zstd.ZstdDecompressor()
+                payload = bytes(magic_buf)
+                magic_buf.clear()
+                _write_payload(fh, payload)
+                return
+            _write_payload(fh, chunk)
+
+        async def _stream_with(http_client: httpx2.AsyncClient, target: str) -> None:
+            nonlocal detected_zstd
+            with dst_path.open("wb") as fh:
+                async with http_client.stream("GET", target) as resp:
+                    resp.raise_for_status()
+                    async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        await asyncio.to_thread(_process_chunk, fh, chunk)
+                if detected_zstd is None and magic_buf:
+                    detected_zstd = False
+                    await asyncio.to_thread(_write_payload, fh, bytes(magic_buf))
+                    magic_buf.clear()
+            if detected_zstd and decomp is not None and not decomp.eof:
+                raise ValueError("truncated zstd .olean stream")
+
+        if rel is not None:
+            await _stream_with(self._client, rel)
+        else:
+            target_url = self._rewrite_oss_url(url)
+            if client is not None:
+                await _stream_with(client, target_url)
+            else:
+                async with self._make_external_http_client(timeout_s=300.0) as ext:
+                    await _stream_with(ext, target_url)
+
+        if category and not (rel is not None and "__repo_source__" in rel):
+            self._oss_traffic.record_get(category, wire_bytes_n)
+        wire_sha = wire_h.hexdigest()
+        raw_sha = raw_h.hexdigest() if detected_zstd else wire_sha
+        return wire_bytes_n, wire_sha, raw_bytes_n, raw_sha
+
     async def _upload_cache_grants(
         self,
         job_id: str,
@@ -2522,10 +2703,12 @@ class WorkerAgent:
         artifact_paths: dict[tuple[str, ArtifactKind], Path],
         artifact_modules: dict[tuple[str, ArtifactKind], str] | None = None,
         artifact_digests: dict[tuple[str, ArtifactKind], tuple[str, int]] | None = None,
+        artifact_compressions: dict[tuple[str, ArtifactKind], str] | None = None,
     ) -> None:
         uploaded: list[UploadedItem] = []
         mod_map = artifact_modules or {}
         digest_map = artifact_digests or {}
+        comp_map = artifact_compressions or {}
 
         async def _stream_file(p: Path):
             def _read_next(fh: Any) -> bytes:
@@ -2578,6 +2761,10 @@ class WorkerAgent:
                                 module=mod_map.get((g.cache_key, g.kind), ""),
                                 size_bytes=size_bytes,
                                 sha256=sha_hex,
+                                compression=comp_map.get(
+                                    (g.cache_key, g.kind),
+                                    str(getattr(g, "compression", "") or ""),
+                                ),
                             )
                         last_err = f"HTTP {resp.status_code}"
                         if resp.status_code < 500 and resp.status_code != 429:

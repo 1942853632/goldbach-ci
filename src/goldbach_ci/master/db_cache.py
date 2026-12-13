@@ -78,6 +78,7 @@ class CacheAndOutboxMixin:
                 rec["storage_key"],
                 int(rec["size_bytes"]),
                 rec["sha256"],
+                str(rec.get("compression") or ""),
                 now_iso,
             )
             for rec in records
@@ -86,12 +87,13 @@ class CacheAndOutboxMixin:
             self._conn.executemany(
                 """
                 INSERT INTO cache_objects (
-                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)
+                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, compression, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', ?)
                 ON CONFLICT(cache_key, kind) DO UPDATE SET
                     storage_key = excluded.storage_key,
                     size_bytes = excluded.size_bytes,
                     sha256 = excluded.sha256,
+                    compression = excluded.compression,
                     status = 'available'
                 """,
                 params,
@@ -108,20 +110,22 @@ class CacheAndOutboxMixin:
         storage_key: str,
         size_bytes: int,
         sha256: str,
+        compression: str = "",
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO cache_objects (
-                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)
+                    cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, compression, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', ?)
                 ON CONFLICT(cache_key, kind) DO UPDATE SET
                     storage_key = excluded.storage_key,
                     size_bytes = excluded.size_bytes,
                     sha256 = excluded.sha256,
+                    compression = excluded.compression,
                     status = 'available'
                 """,
-                (cache_key, kind.value, module, base_snapshot_id, storage_key, size_bytes, sha256, utc_iso()),
+                (cache_key, kind.value, module, base_snapshot_id, storage_key, size_bytes, sha256, compression, utc_iso()),
             )
             self._conn.commit()
 

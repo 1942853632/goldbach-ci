@@ -450,11 +450,12 @@ def export_module_leck_bundle_to_file(
     dst_path: Path,
     *,
     compresslevel: int = 1,
+    zstd_level: int = 0,
     out_manifest: list[str] | None = None,
     record_index: dict[str, tuple[Path, dict]] | None = None,
     record_key: str | None = None,
 ) -> int | None:
-    """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
+    """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, gzip or zstd)."""
     objects_dir = leck_store_dir / "objects"
     if not objects_dir.is_dir():
         return None
@@ -486,9 +487,14 @@ def export_module_leck_bundle_to_file(
         return ti
 
     try:
-        with tarfile.open(tmp_path, mode="w:gz", compresslevel=compresslevel) as tf:
-            tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
-            tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
+        if zstd_level > 0:
+            with tarfile.open(tmp_path, mode="w:zst", level=zstd_level) as tf:
+                tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
+                tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
+        else:
+            with tarfile.open(tmp_path, mode="w:gz", compresslevel=compresslevel) as tf:
+                tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
+                tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
         if os.name == "posix":
             os.chmod(tmp_path, 0o444)
         size = tmp_path.stat().st_size
@@ -639,7 +645,7 @@ def install_leck_bundle_manifest(leck_store_dir: Path, bundle_bytes: bytes) -> l
     extracted_objects: dict[str, bytes] = {}
     extracted_records: dict[str, bytes] = {}
     try:
-        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
+        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:*") as tf:
             for member in tf.getmembers():
                 if not member.isfile() or member.issym() or member.islnk():
                     return None
@@ -735,7 +741,7 @@ def install_leck_bundle_manifest_from_file(leck_store_dir: Path, bundle_path: Pa
                 pass
 
     try:
-        with tarfile.open(bundle_path, mode="r:gz") as tf:
+        with tarfile.open(bundle_path, mode="r:*") as tf:
             for member in tf:
                 if not member.isfile() or member.issym() or member.islnk():
                     _cleanup_staged()

@@ -637,7 +637,9 @@ class MasterRuntime:
                     continue
                 if (art.cache_key, art.kind) in existing_cache:
                     continue
-                storage_key = self.cache_storage_key(art.kind, art.cache_key, art.module)
+                storage_key = self.cache_storage_key(
+                    art.kind, art.cache_key, art.module, compression=art.compression
+                )
             else:
                 if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
                     continue
@@ -661,6 +663,7 @@ class MasterRuntime:
                     size_bytes=art.size_bytes,
                     sha256=art.sha256,
                     md5_b64=art.md5_b64,
+                    compression=art.compression,
                     ttl_s=upload_ttl,
                 )
             )
@@ -672,12 +675,22 @@ class MasterRuntime:
         return "/".join(parts)
 
     @classmethod
-    def cache_storage_key(cls, kind: ArtifactKind, cache_key: str, module: str = "") -> str:
+    def cache_storage_key(
+        cls,
+        kind: ArtifactKind,
+        cache_key: str,
+        module: str = "",
+        *,
+        compression: str = "",
+    ) -> str:
         mod_dir = cls._module_rel_dir(module) if module else ""
+        is_zstd = compression.startswith("zstd")
         if kind == ArtifactKind.OLEAN:
-            return f"artifacts/{mod_dir}/{cache_key}.olean" if mod_dir else f"cache/olean/{cache_key}.olean"
+            ext = ".olean.zst" if is_zstd else ".olean"
+            return f"artifacts/{mod_dir}/{cache_key}{ext}" if mod_dir else f"cache/olean/{cache_key}{ext}"
         if kind == ArtifactKind.LECK_RECORD:
-            return f"artifacts/{mod_dir}/{cache_key}.leck.tar.gz" if mod_dir else f"cache/leck/records/{cache_key}.leck.tar.gz"
+            ext = ".leck.tar.zst" if is_zstd else ".leck.tar.gz"
+            return f"artifacts/{mod_dir}/{cache_key}{ext}" if mod_dir else f"cache/leck/records/{cache_key}{ext}"
         if kind == ArtifactKind.LECK_OBJECT:
             return f"artifacts/{mod_dir}/{cache_key}.leck.obj" if mod_dir else f"cache/leck/objects/{cache_key}"
         return f"snapshots/base/{cache_key}.tar.zst"

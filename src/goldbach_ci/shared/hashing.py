@@ -7,11 +7,13 @@ import hashlib
 import hmac
 import os
 import time
+from compression import zstd as _zstd
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 CACHE_KEY_VERSION = "goldbach-ci-v2-cache-v1"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,41 @@ def sha256_and_md5_b64_file(path: Path) -> tuple[str, str]:
             h_sha.update(chunk)
             h_md5.update(chunk)
     return h_sha.hexdigest(), base64.b64encode(h_md5.digest()).decode("ascii")
+
+
+def compress_file_zstd(src_path: Path, dst_path: Path, *, level: int = 4) -> tuple[int, str, str]:
+    """Stream-compress `src_path` to `dst_path` with Zstd in O(1) RAM.
+
+    Returns `(compressed_size_bytes, compressed_sha256_hex, compressed_md5_b64)` computed
+    in the same pass so no second disk read is needed before OSS PUT.
+    """
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    comp = _zstd.ZstdCompressor(level=level)
+    h_sha = hashlib.sha256()
+    h_md5 = hashlib.md5()
+    total_out = 0
+    with src_path.open("rb") as fin, dst_path.open("wb") as fout:
+        for chunk in iter(lambda: fin.read(1024 * 1024), b""):
+            out = comp.compress(chunk)
+            if out:
+                fout.write(out)
+                h_sha.update(out)
+                h_md5.update(out)
+                total_out += len(out)
+        tail = comp.flush()
+        if tail:
+            fout.write(tail)
+            h_sha.update(tail)
+            h_md5.update(tail)
+            total_out += len(tail)
+    return total_out, h_sha.hexdigest(), base64.b64encode(h_md5.digest()).decode("ascii")
+
+
+def decompress_zstd_bytes_if_needed(data: bytes, *, expect_zstd: bool = False) -> bytes:
+    """Decompress `data` when `expect_zstd` is set or it starts with the 4-byte Zstd magic."""
+    if expect_zstd or data.startswith(ZSTD_MAGIC):
+        return _zstd.decompress(data)
+    return data
 
 
 def compute_cache_key(

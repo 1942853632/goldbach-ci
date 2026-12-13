@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS cache_objects (
     storage_key       TEXT NOT NULL,
     size_bytes        INTEGER NOT NULL,
     sha256            TEXT NOT NULL,
+    compression       TEXT NOT NULL DEFAULT '',
     status            TEXT NOT NULL DEFAULT 'available',
     hit_count         INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL,
@@ -437,11 +438,24 @@ class MasterStoreBase:
             ("workers", "cache_large_files", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "cache_ephemeral_gb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "work_used_gb", "REAL NOT NULL DEFAULT 0.0"),
+            ("cache_objects", "compression", "TEXT NOT NULL DEFAULT ''"),
         ]
+        added_cache_compression = False
         for table, col, ddl in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                if table == "cache_objects" and col == "compression":
+                    added_cache_compression = True
+        if added_cache_compression:
+            self._conn.execute(
+                "UPDATE cache_objects SET compression = 'gzip:1' "
+                "WHERE kind = 'leck_record' AND compression = '' AND storage_key LIKE '%.tar.gz'"
+            )
+            self._conn.execute(
+                "UPDATE cache_objects SET compression = 'zstd' "
+                "WHERE compression = '' AND storage_key LIKE '%.zst'"
+            )
 
     def close(self) -> None:
         with self._lock:

@@ -148,6 +148,7 @@ class ArtifactDescriptor(BaseModel):
     sha256: str
     md5_b64: str | None = None
     is_dep_rebuild: bool = False
+    compression: str = ""
 
 
 class PresignedGrant(BaseModel):
@@ -158,6 +159,7 @@ class PresignedGrant(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     size_bytes: int | None = None
     sha256: str | None = None
+    compression: str = ""
     expires_at: datetime
 
 
@@ -573,6 +575,7 @@ class UploadedItem(BaseModel):
     module: str = ""
     size_bytes: int
     sha256: str
+    compression: str = ""
 
 
 class CacheUploadedRequest(BaseModel):

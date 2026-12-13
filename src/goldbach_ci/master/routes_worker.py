@@ -220,6 +220,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                         kind=item.kind,
                         size_bytes=int(cached["size_bytes"]),
                         sha256=cached["sha256"],
+                        compression=str(cached.get("compression") or ""),
                         ttl_s=cfg.storage.presign_ttl_seconds,
                     )
                 )
@@ -235,6 +236,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                                 kind=ArtifactKind.LECK_RECORD,
                                 size_bytes=int(leck_cached["size_bytes"]),
                                 sha256=leck_cached["sha256"],
+                                compression=str(leck_cached.get("compression") or ""),
                                 ttl_s=cfg.storage.presign_ttl_seconds,
                             )
                         )
@@ -405,22 +407,28 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         failed: list[str] = []
         sem = asyncio.Semaphore(16)
 
-        async def _verify_item(item: Any) -> tuple[Any, str, str, bool]:
+        async def _verify_item(item: Any) -> tuple[Any, str, str, str, bool]:
             mod_name = item.module or row["module"]
-            skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)
+            comp = str(getattr(item, "compression", "") or "")
+            if not comp and item.kind == ArtifactKind.LECK_RECORD:
+                comp = "gzip:1"
+            if comp.startswith("zstd"):
+                skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module, compression=comp)
+            else:
+                skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)
             async with sem:
                 try:
                     exists, size = await master_storage.head(skey)
                 except Exception as exc:
                     LOG.warning("HEAD failed during cache-uploaded for %s (%s): %s", skey, job_id, exc)
-                    return item, mod_name, skey, False
-            return item, mod_name, skey, bool(exists and size == item.size_bytes)
+                    return item, mod_name, skey, comp, False
+            return item, mod_name, skey, comp, bool(exists and size == item.size_bytes)
 
         is_conflict_job = row.get("archive_status") == ArchiveStatus.CONFLICT.value
         conflict_delete_keys: list[str] = []
         to_register: list[dict[str, Any]] = []
         results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))
-        for item, mod_name, skey, ok in results:
+        for item, mod_name, skey, comp, ok in results:
             if not ok:
                 failed.append(item.cache_key)
                 continue
@@ -439,6 +447,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     "storage_key": skey,
                     "size_bytes": item.size_bytes,
                     "sha256": item.sha256,
+                    "compression": comp,
                 }
             )
         if to_register:
