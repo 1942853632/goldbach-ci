@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
 
 from ..shared.hashing import sha256_bytes, sha256_text
@@ -423,8 +423,12 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         )
 
     @router.post("/ci/v4/jobs/{job_id}/cancel", dependencies=[Depends(require_web)], response_model=JobCancelResponse)
-    async def web_cancel_job(job_id: str, req: JobCancelRequest) -> JobCancelResponse:
-        row, cancelled = master_store.cancel_job(job_id, req.reason)
+    async def web_cancel_job(
+        job_id: str,
+        req: JobCancelRequest | None = Body(default=None),
+    ) -> JobCancelResponse:
+        reason = (req.reason if req is not None else "").strip() or "cancelled"
+        row, cancelled = master_store.cancel_job(job_id, reason)
         if row is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:

@@ -655,20 +655,33 @@ class JobsMixin:
 
     def cancel_job(self, job_id: str, reason: str) -> tuple[dict[str, Any] | None, bool]:
         now_iso = utc_iso()
+        clean_reason = (reason or "").strip() or "cancelled"
         with self._lock:
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 return None, False
             if JobStatus(row["status"]) in TERMINAL_JOB_STATUSES:
                 return dict(row), False
+            log_bytes = int(row["log_bytes"] or 0)
+            log_path_raw = row["log_path"]
+            if log_path_raw:
+                try:
+                    log_file = Path(log_path_raw)
+                    log_file.parent.mkdir(parents=True, exist_ok=True)
+                    line = f"[{now_iso}] [CANCEL] {clean_reason[:4096]}\n".encode()
+                    with log_file.open("ab") as fh:
+                        fh.write(line)
+                    log_bytes = log_file.stat().st_size
+                except OSError:
+                    pass
             self._conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'cancelled', phase = 'cancelled', phase_detail = ?, phase_updated_at = ?,
-                    diagnostic = ?, finished_at = ?, lease_expires_at = NULL
+                    diagnostic = ?, log_bytes = ?, finished_at = ?, lease_expires_at = NULL
                 WHERE job_id = ?
                 """,
-                (reason[:512], now_iso, reason[:4096], now_iso, job_id),
+                (clean_reason[:512], now_iso, clean_reason[:4096], log_bytes, now_iso, job_id),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()

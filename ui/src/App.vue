@@ -274,15 +274,20 @@ async function openJob(jobId: string) {
   }
 }
 
-async function cancelJob(jobId: string) {
-  if (!confirm(`确认取消作业 ${jobId}？`)) return;
-  await apiFetch(`/api/admin/v1/jobs/${encodeURIComponent(jobId)}/cancel`, adminToken.value, {
-    method: "POST",
-    body: JSON.stringify({ reason: "cancelled by admin" }),
-  });
-  await refreshActive();
-  if (selectedJob.value?.job_id === jobId) {
-    await openJob(jobId);
+async function cancelJob(jobId: string, reason = "") {
+  const cleanReason = reason.trim() || "cancelled by admin";
+  try {
+    actionError.value = "";
+    await apiFetch(`/api/admin/v1/jobs/${encodeURIComponent(jobId)}/cancel`, adminToken.value, {
+      method: "POST",
+      body: JSON.stringify({ reason: cleanReason }),
+    });
+    await refreshActive();
+    if (selectedJob.value?.job_id === jobId) {
+      await openJob(jobId);
+    }
+  } catch (err: unknown) {
+    actionError.value = err instanceof Error ? err.message : String(err);
   }
 }
 

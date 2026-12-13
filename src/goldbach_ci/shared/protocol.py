@@ -352,7 +352,7 @@ class JobSubmitResponse(BaseModel):
 
 
 class JobCancelRequest(BaseModel):
-    reason: str = "cancelled"
+    reason: str = Field(default="cancelled", max_length=4000)
 
 
 class JobCancelResponse(BaseModel):
