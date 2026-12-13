@@ -83,7 +83,7 @@ def _proof_payload(
     return meta, bundle
 
 
-@pytest.mark.parametrize("value", [0, -1800, 1799, 1801, "1800", 1800.0, True, None])
+@pytest.mark.parametrize("value", [-1800, 1, 1799, 1801, "1800", 1800.0, False, True, None])
 def test_points_extension_rejects_invalid_metadata(value: object) -> None:
     from goldbach_ci.shared.protocol import JobSubmitMeta
 
@@ -122,7 +122,8 @@ async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path:
             if status != 401:
                 assert response.json()["effective_replay_timeout_s"] == base.replay_timeout_s + 1800
                 assert response.json()["effective_job_timeout_s"] == base.effective_job_timeout_s()
-        mismatch = await client.post("/ci/v4/jobs", data={"meta": json.dumps(meta)}, files=files, headers=web)
+        no_extension = dict(meta, verification_extension_seconds=0)
+        mismatch = await client.post("/ci/v4/jobs", data={"meta": json.dumps(no_extension)}, files=files, headers=web)
         assert mismatch.status_code == 409
         for attempt in (1, 2):
             response = await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=worker)
@@ -153,8 +154,12 @@ async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_points_extension_respects_replay_cap_without_affecting_normal_jobs(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path, max_replay_timeout_s=5000)
+@pytest.mark.parametrize("cap", ["replay", "job"])
+async def test_points_extension_respects_caps_without_affecting_normal_jobs(tmp_path: Path, cap: str) -> None:
+    cfg = _make_cfg(tmp_path, **({"max_replay_timeout_s": 5000} if cap == "replay" else {}))
+    if cap == "job":
+        tier = cfg.tiers["grh"]
+        tier.job_timeout_s = tier.replay_timeout_s + 1799
     repo = ProofRepoManager(cfg.github_sync)
     repo.set_static_snapshot("abc12345", {})
     app = create_app(cfg, repo=repo, start_loops=False)

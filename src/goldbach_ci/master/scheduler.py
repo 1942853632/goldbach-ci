@@ -512,12 +512,7 @@ class MasterRuntime:
         if job_s > 0 and extra_total_s > 0:
             job_s = max(base.effective_job_timeout_s() + extra_total_s, job_s + extra_total_s)
 
-        if verification_extension_seconds:
-            if job_s == 0:
-                job_s = base.cache_fetch_timeout_s + base.dep_compile_timeout_s + compile_s + replay_s + 60
-            replay_s = min(max(replay_s, replay_cap), replay_s + verification_extension_seconds)
-
-        return ResourceLimits(
+        limits = ResourceLimits(
             cpus=max(0.25, cpus),
             memory_mb=max(256, mem),
             cache_fetch_timeout_s=base.cache_fetch_timeout_s,
@@ -528,6 +523,10 @@ class MasterRuntime:
             job_timeout_s=job_s,
             fsize_mb=base.fsize_mb,
         )
+        if verification_extension_seconds:
+            limits.job_timeout_s = limits.effective_job_timeout_s()
+            limits.replay_timeout_s = min(max(replay_s, replay_cap), replay_s + verification_extension_seconds)
+        return limits
 
     def enqueue_job_event(
         self,

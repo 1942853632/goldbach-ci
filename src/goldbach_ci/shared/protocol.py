@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class BundleProfile(StrEnum):
@@ -313,7 +313,7 @@ class JobSubmitMeta(BaseModel):
     extra_compile_timeout_s: int = Field(default=0, ge=0)
     extra_replay_timeout_s: int = Field(default=0, ge=0)
     timeout_boost_reason: str = Field(default="", max_length=256)
-    verification_extension_seconds: int = Field(default=0, strict=True, ge=1800, le=1800)
+    verification_extension_seconds: int = Field(default=0, strict=True)
     module: str
     entry_file: str | None = None
     frozen_statement: str
@@ -327,6 +327,13 @@ class JobSubmitMeta(BaseModel):
     harness: str = ""
     harness_version: str = ""
     callback_url: str | None = None
+
+    @field_validator("verification_extension_seconds")
+    @classmethod
+    def validate_verification_extension(cls, seconds: int) -> int:
+        if seconds not in (0, 1800):
+            raise ValueError("must be 0 or 1800")
+        return seconds
 
 
 class JobSubmitResponse(BaseModel):

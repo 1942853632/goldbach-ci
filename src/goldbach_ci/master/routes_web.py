@@ -71,7 +71,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         baseline = runtime.effective_limits(tier, None, None, submitter=submitter)
         extended = runtime.effective_limits(tier, None, None, submitter=submitter,
                                             verification_extension_seconds=seconds)
-        return extended.replay_timeout_s - baseline.replay_timeout_s == seconds
+        return min(extended.replay_timeout_s, extended.effective_job_timeout_s()) - baseline.replay_timeout_s == seconds
 
     def existing_entitlement_conflict(parsed: JobSubmitMeta, row: dict) -> JSONResponse | None:
         if parsed.verification_priority != bool(row["verification_priority"]):
@@ -326,7 +326,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             return _err(422, b_code, b_msg, b_details or None)
 
         if extension and not has_verification_headroom(effective_tier, parsed.submitter, extension):
-            return _err(422, "verification_extension_exceeds_limit", "replay ceiling leaves less than 1800s of headroom")
+            return _err(422, "verification_extension_exceeds_limit", "replay or overall job ceiling leaves less than 1800s of headroom")
 
         if target_main_sha:
             await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
@@ -402,7 +402,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
             tier=row["tier"],
             priority=int(row.get("priority") or 0),
-            uses_grh=created and uses_grh,
+            uses_grh=uses_grh,
             bundle_sha256=row["bundle_sha256"],
             file_count=int(row["file_count"]),
             external_imports=sorted(json.loads(row["external_dag_json"] or "{}").keys()),
