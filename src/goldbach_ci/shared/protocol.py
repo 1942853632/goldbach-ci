@@ -490,6 +490,7 @@ class WorkerLeaseResponse(BaseModel):
     kind: JobKind
     task_id: str
     tier: str
+    uses_grh: bool | None = None
     compile_profile: str | None = None
     lease_token: str
     lease_expires_at: datetime

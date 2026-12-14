@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import json
 import logging
 import os
@@ -34,10 +35,33 @@ if str(SRC_DIR) not in sys.path:
 from goldbach_ci.master.scheduler import MasterRuntime  # noqa: E402
 from goldbach_ci.master.storage import OssStorage, build_storage  # noqa: E402
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig  # noqa: E402
-from goldbach_ci.shared.hashing import compress_file_zstd, sha256_file  # noqa: E402
+from goldbach_ci.shared.hashing import (  # noqa: E402
+    _zstd,
+    compress_file_zstd,
+    sha256_and_md5_b64_file,
+    sha256_file,
+)
 from goldbach_ci.shared.protocol import ArtifactKind  # noqa: E402
 
 LOG = logging.getLogger("gbci.recompress_zstd")
+
+
+def transcode_leck_tar_to_zstd(src_path: Path, dst_path: Path, *, level: int = 4) -> tuple[int, str, str]:
+    """Stream-transcode a `.leck.tar.gz` (or raw `.tar`) archive to `.leck.tar.zst` with O(1) RAM."""
+    if _zstd is None:
+        raise RuntimeError("Python 3.14 compression.zstd is required for Zstd transcoding")
+    with src_path.open("rb") as probe:
+        magic = probe.read(2)
+    opener = gzip.open if magic == b"\x1f\x8b" else open
+    with opener(src_path, "rb") as src_fh, _zstd.open(dst_path, "wb", level=level) as dst_fh:
+        while True:
+            chunk = src_fh.read(1024 * 1024)
+            if not chunk:
+                break
+            dst_fh.write(chunk)
+    size_bytes = dst_path.stat().st_size
+    sha_hex, md5_b64 = sha256_and_md5_b64_file(dst_path)
+    return size_bytes, sha_hex, md5_b64
 
 
 def _open_rw_db(db_path: Path) -> sqlite3.Connection:
@@ -249,8 +273,9 @@ async def run(args: argparse.Namespace) -> None:
     if not isinstance(storage, OssStorage):
         raise RuntimeError(f"recompress_cache_zstd requires OssStorage, got {type(storage)}")
 
-    if args.kind != "olean":
-        raise RuntimeError(f"Only --kind olean is currently enabled (got {args.kind!r})")
+    if args.kind not in ("olean", "leck_record"):
+        raise RuntimeError(f"Unsupported --kind (got {args.kind!r})")
+    artifact_kind = ArtifactKind.OLEAN if args.kind == "olean" else ArtifactKind.LECK_RECORD
 
     target_comp = f"zstd:{args.level}"
     delete_delay_s = max(int(args.delete_delay_s), int(mcfg.storage.presign_ttl_seconds) + 300)
@@ -262,20 +287,20 @@ async def run(args: argparse.Namespace) -> None:
         except NotImplementedError:
             pass
 
-    # Query initial candidate set (largest-first so top ~1,800 BMOR/giant files shrink immediately)
+    # Query initial candidate set (largest-first so giant files shrink immediately)
     ro = _open_ro_db(db_path)
     try:
         candidates = ro.execute(
             """
             SELECT cache_key, module, storage_key, size_bytes, sha256
             FROM cache_objects
-            WHERE kind = 'olean'
+            WHERE kind = ?
               AND status = 'available'
               AND compression NOT LIKE 'zstd:%'
               AND size_bytes >= ?
             ORDER BY size_bytes DESC
             """,
-            (int(args.min_bytes),),
+            (args.kind, int(args.min_bytes)),
         ).fetchall()
     finally:
         ro.close()
@@ -283,7 +308,8 @@ async def run(args: argparse.Namespace) -> None:
     total_candidates = len(candidates)
     total_raw_gb = sum(int(r[3] or 0) for r in candidates) / (1024**3)
     LOG.info(
-        "Starting olean Zstd recompression: target=%s candidates=%d (%.2f GiB) lanes=%d cpu_guard=%.0f%% delete_delay=%ds",
+        "Starting %s Zstd recompression: target=%s candidates=%d (%.2f GiB) lanes=%d cpu_guard=%.0f%% delete_delay=%ds",
+        args.kind,
         target_comp,
         total_candidates,
         total_raw_gb,
@@ -346,7 +372,7 @@ async def run(args: argparse.Namespace) -> None:
                 if stop_event.is_set():
                     return
 
-                new_sk = MasterRuntime.cache_storage_key(ArtifactKind.OLEAN, ck, mod, compression=target_comp)
+                new_sk = MasterRuntime.cache_storage_key(artifact_kind, ck, mod, compression=target_comp)
                 if new_sk == old_sk:
                     skip_count += 1
                     return
@@ -355,19 +381,21 @@ async def run(args: argparse.Namespace) -> None:
                 tmp_dir = Path(tempfile.mkdtemp(prefix=f"zst-{ck[:10]}-", dir=work_root))
                 try:
                     src_path: Path | None = None
-                    local_cand = local_olean_dir / f"{ck}.olean"
-                    if local_cand.is_file():
-                        try:
-                            if local_cand.stat().st_size == expected_size:
-                                actual_sha = await asyncio.to_thread(sha256_file, local_cand)
-                                if actual_sha == expected_sha:
-                                    src_path = local_cand
-                                    local_hit_count += 1
-                        except OSError:
-                            src_path = None
+                    if args.kind == "olean":
+                        local_cand = local_olean_dir / f"{ck}.olean"
+                        if local_cand.is_file():
+                            try:
+                                if local_cand.stat().st_size == expected_size:
+                                    actual_sha = await asyncio.to_thread(sha256_file, local_cand)
+                                    if actual_sha == expected_sha:
+                                        src_path = local_cand
+                                        local_hit_count += 1
+                            except OSError:
+                                src_path = None
 
                     if src_path is None:
-                        dl_path = tmp_dir / f"{ck}.olean"
+                        dl_ext = ".olean" if args.kind == "olean" else ".leck.tar.gz"
+                        dl_path = tmp_dir / f"{ck}{dl_ext}"
                         dl_sz, dl_sha = await _oss_get_to_file(client, storage, old_sk, dl_path)
                         if dl_sz != expected_size or dl_sha != expected_sha:
                             LOG.warning(
@@ -384,10 +412,16 @@ async def run(args: argparse.Namespace) -> None:
                         src_path = dl_path
                         oss_fetch_count += 1
 
-                    zst_path = tmp_dir / f"{ck}.olean.zst"
-                    zst_size, zst_sha, zst_md5 = await asyncio.to_thread(
-                        compress_file_zstd, src_path, zst_path, level=args.level
-                    )
+                    if args.kind == "olean":
+                        zst_path = tmp_dir / f"{ck}.olean.zst"
+                        zst_size, zst_sha, zst_md5 = await asyncio.to_thread(
+                            compress_file_zstd, src_path, zst_path, level=args.level
+                        )
+                    else:
+                        zst_path = tmp_dir / f"{ck}.leck.tar.zst"
+                        zst_size, zst_sha, zst_md5 = await asyncio.to_thread(
+                            transcode_leck_tar_to_zstd, src_path, zst_path, level=args.level
+                        )
 
                     await _oss_put_file(client, storage, new_sk, zst_path, zst_size, zst_md5)
 
@@ -395,28 +429,38 @@ async def run(args: argparse.Namespace) -> None:
                     updated = 0
                     async with db_lock:
                         def _update_db() -> int:
-                            rw = _open_rw_db(db_path)
-                            try:
-                                rw.execute("BEGIN IMMEDIATE")
+                            for db_attempt in range(8):
+                                rw = _open_rw_db(db_path)
                                 try:
-                                    cur = rw.execute(
-                                        """
-                                        UPDATE cache_objects
-                                        SET storage_key = ?, size_bytes = ?, sha256 = ?, compression = ?
-                                        WHERE cache_key = ?
-                                          AND kind = 'olean'
-                                          AND status = 'available'
-                                          AND storage_key = ?
-                                        """,
-                                        (new_sk, zst_size, zst_sha, target_comp, ck, old_sk),
-                                    )
-                                    rw.execute("COMMIT")
-                                    return int(cur.rowcount or 0)
-                                except Exception:
-                                    rw.execute("ROLLBACK")
+                                    rw.execute("BEGIN IMMEDIATE")
+                                    try:
+                                        cur = rw.execute(
+                                            """
+                                            UPDATE cache_objects
+                                            SET storage_key = ?, size_bytes = ?, sha256 = ?, compression = ?
+                                            WHERE cache_key = ?
+                                              AND kind = ?
+                                              AND status = 'available'
+                                              AND storage_key = ?
+                                            """,
+                                            (new_sk, zst_size, zst_sha, target_comp, ck, args.kind, old_sk),
+                                        )
+                                        rw.execute("COMMIT")
+                                        return int(cur.rowcount or 0)
+                                    except Exception:
+                                        try:
+                                            rw.execute("ROLLBACK")
+                                        except Exception:
+                                            pass
+                                        raise
+                                except sqlite3.OperationalError as db_exc:
+                                    if "locked" in str(db_exc).lower() and db_attempt < 7:
+                                        time.sleep(0.5 * (db_attempt + 1))
+                                        continue
                                     raise
-                            finally:
-                                rw.close()
+                                finally:
+                                    rw.close()
+                            return 0
 
                         updated = await asyncio.to_thread(_update_db)
 
@@ -508,7 +552,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Background Zstd OSS cache recompression tool for Goldbach CI v4")
     parser.add_argument("--master-config", default="/etc/goldbach-ci-v4/master.toml")
     parser.add_argument("--worker-config", default="/etc/goldbach-ci-v4/worker.toml")
-    parser.add_argument("--kind", choices=["olean"], default="olean")
+    parser.add_argument("--kind", choices=["olean", "leck_record"], default="olean")
     parser.add_argument("--level", type=int, default=4)
     parser.add_argument("--max-lanes", type=int, default=4)
     parser.add_argument("--max-cpu-pct", type=float, default=75.0)

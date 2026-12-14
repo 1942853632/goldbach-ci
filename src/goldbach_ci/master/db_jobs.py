@@ -64,6 +64,7 @@ class JobsMixin:
         max_attempts: int = 2,
         target_main_sha: str | None = None,
         priority: int = 0,
+        uses_grh: bool | None = None,
         compile_profile: str | None = None,
         bundle_profile: BundleProfile = BundleProfile.STANDARD,
         extra_compile_timeout_s: int = 0,
@@ -76,6 +77,7 @@ class JobsMixin:
         now_iso = utc_iso()
         log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
         eff_priority = max(0, min(10, int(priority)))
+        uses_grh_db = None if uses_grh is None else (1 if uses_grh else 0)
         extra_c = max(0, int(extra_compile_timeout_s))
         extra_r = max(0, int(extra_replay_timeout_s))
         boost_reason = (timeout_boost_reason or "").strip()[:256]
@@ -86,7 +88,7 @@ class JobsMixin:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, priority, compile_profile, bundle_profile,
+                    job_id, task_id, kind, tier, uses_grh, priority, compile_profile, bundle_profile,
                     extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
                     module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
@@ -96,7 +98,7 @@ class JobsMixin:
                     bundle_key, bundle_sha256, file_count, target_main_sha, parse_ms, guard_ms,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?,
                     ?, ?, ?,
@@ -112,6 +114,7 @@ class JobsMixin:
                     task_id,
                     kind.value,
                     tier,
+                    uses_grh_db,
                     eff_priority,
                     compile_profile,
                     bundle_profile.value,

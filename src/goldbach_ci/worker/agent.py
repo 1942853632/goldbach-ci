@@ -1296,10 +1296,19 @@ class WorkerAgent:
         all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
         for cm in sub_res.compiled.values():
             precomputed_olean_digests.update(cm.olean_part_digests)
-        uses_grh = lease.tier == "grh" or any(
+        direct_grh = any(is_grh_import(imp) for imp in lease.statement_imports) or any(
             is_grh_import(imp)
             for p in src_root.rglob("*.lean")
             for imp in parse_imports_fast(p.read_text(encoding="utf-8", errors="replace"))
+        )
+        # Only enable the GRH Leck baseline (Main/Statements) when the job actually depends on
+        # GRH imports (directly or transitively via external_dag). Non-GRH jobs routed to `grh`
+        # workers must stay on the `standard` baseline so `grh` and `standard` workers share
+        # identical Leck Merkle keys and never miss each other's cached `leck_record`s.
+        uses_grh = (
+            (bool(lease.uses_grh) or direct_grh)
+            if lease.uses_grh is not None
+            else (lease.tier == "grh" or direct_grh)
         )
         if ext_cache_keys:
             def _touch_ext_leck() -> None:
@@ -2132,7 +2141,12 @@ class WorkerAgent:
         )
         await self._report_phase(lease, JobPhase.CHECKING_STATEMENT, init_stmt_detail)
 
-        uses_grh = lease.tier == "grh" or any(is_grh_import(imp) for imp in effective_imports)
+        direct_grh = any(is_grh_import(imp) for imp in effective_imports)
+        uses_grh = (
+            (bool(lease.uses_grh) or direct_grh)
+            if lease.uses_grh is not None
+            else (lease.tier == "grh" or direct_grh)
+        )
         out = await self.leck.check_statement(
             statement_text=lease.frozen_statement,
             statement_imports=lease.statement_imports,

@@ -4,7 +4,6 @@ Before=slices.target
 
 [Slice]
 MemoryAccounting=yes
-CPUAccounting=yes
 TasksAccounting=yes
 # On a 48C / 251 GiB host running 5 standard + 5 grh workers:
 # - Soft throttle & reclaim starts at 205 GiB (spilling cold pages to zstd zram)

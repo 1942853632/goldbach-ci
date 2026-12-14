@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .. import __version__
 from ..shared.hashing import sign_local_storage_url, verify_local_storage_sig
+from ..shared.policy import is_grh_import
 from ..shared.protocol import (
     ArchiveStatus,
     ArtifactKind,
@@ -151,12 +152,35 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
         )
         lease_exp = datetime.fromtimestamp(float(row["lease_expires_at"]), tz=UTC)
+        statement_imports = json.loads(row["statement_imports_json"] or "[]")
+        submission_dag = json.loads(row["submission_dag_json"] or "{}")
+        external_dag = json.loads(row["external_dag_json"] or "{}")
+        raw_uses_grh = row.get("uses_grh")
+        lease_uses_grh: bool | None = bool(raw_uses_grh) if raw_uses_grh is not None else None
+        if lease_uses_grh is None and row["kind"] in (
+            JobKind.VERIFY_PROOF.value,
+            JobKind.REFUTE.value,
+            JobKind.CHECK_STATEMENT.value,
+        ):
+            if any(is_grh_import(imp) for imp in statement_imports):
+                lease_uses_grh = True
+            elif not external_dag:
+                lease_uses_grh = False
+            else:
+                cgraph = master_repo.snapshot.community_graph
+                if all(mod in cgraph for mod in external_dag):
+                    lease_uses_grh = any(
+                        is_grh_import(imp)
+                        for mod in external_dag
+                        for imp in cgraph.get(mod, ())
+                    )
         resp = WorkerLeaseResponse(
             job_id=row["job_id"],
             attempt=int(row["attempt"]),
             kind=JobKind(row["kind"]),
             task_id=row["task_id"],
             tier=row["tier"],
+            uses_grh=lease_uses_grh,
             compile_profile=row.get("compile_profile"),
             bundle_profile=row["bundle_profile"],
             lease_token=row["lease_token"],
@@ -165,9 +189,9 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             entry_file=row["entry_file"],
             frozen_statement=row["frozen_statement"],
             statement_sha256=row["statement_sha256"],
-            statement_imports=json.loads(row["statement_imports_json"] or "[]"),
-            submission_dag=json.loads(row["submission_dag_json"] or "{}"),
-            external_dag=json.loads(row["external_dag_json"] or "{}"),
+            statement_imports=statement_imports,
+            submission_dag=submission_dag,
+            external_dag=external_dag,
             external_sources_sha256=json.loads(row["external_sources_sha256_json"] or "{}"),
             bundle_get_url=bundle_url,
             bundle_sha256=row["bundle_sha256"],

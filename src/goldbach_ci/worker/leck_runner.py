@@ -1045,7 +1045,7 @@ class LeckRunner:
         if prepared_mod_count > 1 or prep_wall_s >= 1.0:
             log_fn(
                 f"[LECK] Prepared {prepared_mod_count} modules for replay "
-                f"(reused={parts_reused} hashed={parts_hashed} wall={prep_wall_s:.2f}s)"
+                f"(baseline={'grh' if uses_grh else 'standard'} reused={parts_reused} hashed={parts_hashed} wall={prep_wall_s:.2f}s)"
             )
         prepared_file = work_dir / "prepared.json"
 

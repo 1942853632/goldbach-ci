@@ -619,7 +619,6 @@ async def main() -> None:
             "--collect",
             "--quiet",
             f"--working-directory={src_root}",
-            "--property=CPUAccounting=yes",
             "--property=MemoryAccounting=yes",
             f"--property=CPUQuota={args.threads * 100}%",
             "--property=Nice=15",

@@ -295,6 +295,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             task_id=parsed.task_id,
             kind=JobKind(parsed.kind),
             tier=effective_tier,
+            uses_grh=uses_grh,
             module=parsed.module,
             entry_file=parsed.entry_file,
             frozen_statement=parsed.frozen_statement,
