@@ -94,7 +94,7 @@ def test_points_extension_rejects_invalid_metadata(value: object) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("job_timeout_s", [0, 12600])
+@pytest.mark.parametrize("job_timeout_s", [0, 6660, 12600])
 async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path: Path, job_timeout_s: int) -> None:
     cfg = _make_cfg(tmp_path)
     cfg.tiers["grh"].job_timeout_s = job_timeout_s
@@ -109,31 +109,64 @@ async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path:
     ).jwt
     worker = {"Authorization": f"Bearer {token}"}
     meta, bundle = _proof_payload("paid-points")
-    paid = dict(meta, verification_extension_seconds=1800)
+    paid = dict(meta, verification_extension_seconds=1800, verification_priority=True)
     files = {"bundle": ("bundle.tar.gz", bundle, "application/gzip")}
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
         assert (await client.get("/ci/v4/capabilities")).status_code == 401
+        assert (await client.post("/api/worker/v1/heartbeat", headers=worker, json={"hostname": "test-host"})).status_code == 200
+        assert (await client.post(
+            "/api/worker/v1/jobs/lease?wait=0", headers=worker, json={"supports_pre_replay_timeout": True},
+        )).status_code == 204
         capabilities = await client.get("/ci/v4/capabilities", headers=web)
         assert capabilities.status_code == 200
-        assert capabilities.json() == {"verification_extension_seconds": 1800, "verification_priority": True}
-        for headers, status in [({}, 401), (web, 202), (web, 200)]:
-            response = await client.post("/ci/v4/jobs", data={"meta": json.dumps(paid)}, files=files, headers=headers)
+        assert capabilities.json() == {
+            "verification_extension_seconds": 1800, "verification_priority": True, "paid_verification_protocol": 1,
+        }
+        assert type(capabilities.json()["paid_verification_protocol"]) is int
+        for path, headers, status in [("paid-jobs", {}, 401), ("paid-jobs", web, 202), ("jobs", web, 200)]:
+            response = await client.post(f"/ci/v4/{path}", data={"meta": json.dumps(paid)}, files=files, headers=headers)
             assert response.status_code == status, response.text
             if status != 401:
-                assert response.json()["effective_replay_timeout_s"] == base.replay_timeout_s + 1800
-                assert response.json()["effective_job_timeout_s"] == base.effective_job_timeout_s()
-        no_extension = dict(meta, verification_extension_seconds=0)
-        mismatch = await client.post("/ci/v4/jobs", data={"meta": json.dumps(no_extension)}, files=files, headers=web)
-        assert mismatch.status_code == 409
+                ack = response.json()
+                assert ack["job_id"] == meta["job_id"]
+                assert type(ack["verification_extension_seconds"]) is int
+                assert ack["verification_extension_seconds"] == 1800
+                assert ack["verification_priority"] is True
+                assert ack["effective_replay_timeout_s"] == base.replay_timeout_s + 1800
+                assert ack["effective_job_timeout_s"] == base.effective_job_timeout_s()
+        for altered, code in [
+            (dict(paid, verification_extension_seconds=0), "verification_extension_conflict"),
+            (dict(paid, verification_priority=False), "verification_priority_conflict"),
+        ]:
+            mismatch = await client.post("/ci/v4/paid-jobs", data={"meta": json.dumps(altered)}, files=files, headers=web)
+            assert mismatch.status_code == 409
+            conflict = mismatch.json()
+            assert conflict["code"] == code
+            assert conflict["job_id"] == meta["job_id"]
+            assert type(conflict["verification_extension_seconds"]) is int
+            assert conflict["verification_extension_seconds"] == 1800
+            assert conflict["verification_priority"] is True
+        # A later configuration reduction applies only to new sales, not these retries or leases.
+        accepted_total = base.effective_job_timeout_s()
+        base.job_timeout_s = 5000
+        assert (await client.get("/ci/v4/capabilities", headers=web)).json()["verification_extension_seconds"] == 0
+        retry = await client.post("/ci/v4/jobs", data={"meta": json.dumps(paid)}, files=files, headers=web)
+        assert retry.status_code == 200
+        assert retry.json()["effective_job_timeout_s"] == accepted_total
+        detail = await client.get(f"/ci/v4/jobs/{meta['job_id']}", headers=web)
+        assert detail.json()["effective_job_timeout_s"] == accepted_total
         for attempt in (1, 2):
-            response = await client.post("/api/worker/v1/jobs/lease?wait=0", json={}, headers=worker)
+            response = await client.post(
+                "/api/worker/v1/jobs/lease?wait=0", json={"supports_pre_replay_timeout": True}, headers=worker,
+            )
             assert response.status_code == 200, response.text
             lease = response.json()
             assert lease["attempt"] == attempt
             limits = ResourceLimits.model_validate(lease["resource_limits"])
             assert limits.replay_timeout_s == base.replay_timeout_s + 1800
             assert limits.compile_timeout_s == base.compile_timeout_s
-            assert limits.effective_job_timeout_s() == base.effective_job_timeout_s()
+            assert limits.effective_job_timeout_s() == accepted_total
+            assert limits.pre_replay_timeout_s + limits.replay_timeout_s == accepted_total
             hb = await client.post(
                 "/api/worker/v1/heartbeat", headers=worker,
                 json={"hostname": "test-host", "active_jobs": [{
@@ -142,7 +175,7 @@ async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path:
             )
             assert hb.status_code == 200, hb.text
             assert hb.json()["lease_extended_s"] == cfg.lease_timeout_s
-            assert meta["job_id"] not in hb.json()["active_job_limits"]
+            assert hb.json()["active_job_limits"][meta["job_id"]] == lease["resource_limits"]
             if attempt == 1:
                 store = app.state.store
                 with store._lock:
@@ -154,24 +187,35 @@ async def test_points_extension_only_extends_replay_and_survives_retry(tmp_path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap", ["replay", "job"])
+@pytest.mark.parametrize("cap", ["replay", "job", "no-preparation-headroom"])
 async def test_points_extension_respects_caps_without_affecting_normal_jobs(tmp_path: Path, cap: str) -> None:
     cfg = _make_cfg(tmp_path, **({"max_replay_timeout_s": 5000} if cap == "replay" else {}))
-    if cap == "job":
+    if cap != "replay":
         tier = cfg.tiers["grh"]
-        tier.job_timeout_s = tier.replay_timeout_s + 1799
+        tier.job_timeout_s = tier.replay_timeout_s + (1799 if cap == "job" else 1800)
     repo = ProofRepoManager(cfg.github_sync)
     repo.set_static_snapshot("abc12345", {})
     app = create_app(cfg, repo=repo, start_loops=False)
     web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
     meta, bundle = _proof_payload("cap-points")
+    token = issue_worker_jwt(
+        secret=cfg.jwt_secret, worker_id="grh-1", tier="grh", trust=TrustLevel.TRUSTED,
+        days=7, master_url=cfg.public_url,
+    ).jwt
+    worker = {"Authorization": f"Bearer {token}"}
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert (await client.post("/api/worker/v1/heartbeat", headers=worker, json={"hostname": "test-host"})).status_code == 200
+        assert (await client.post(
+            "/api/worker/v1/jobs/lease?wait=0", headers=worker, json={"supports_pre_replay_timeout": True},
+        )).status_code == 204
         capabilities = await client.get("/ci/v4/capabilities", headers=web)
-        assert capabilities.json() == {"verification_extension_seconds": 0, "verification_priority": True}
+        assert capabilities.json() == {
+            "verification_extension_seconds": 0, "verification_priority": True, "paid_verification_protocol": 1,
+        }
         for request_meta, status, code in [
             (dict(meta, verification_extension_seconds=1800, kind="check_statement"), 422, "verification_extension_not_supported"),
             (dict(meta, verification_extension_seconds=1800, extra_compile_timeout_s=10), 422, "conflicting_timeout_boost"),
-            (dict(meta, verification_extension_seconds=1800), 422, "verification_extension_exceeds_limit"),
+            (dict(meta, verification_extension_seconds=1800), 409, "verification_extension_exceeds_limit"),
             (meta, 202, None),
         ]:
             response = await client.post(
@@ -181,8 +225,14 @@ async def test_points_extension_respects_caps_without_affecting_normal_jobs(tmp_
             assert response.status_code == status, response.text
             if code:
                 assert response.json()["code"] == code
+                assert app.state.store.get_job_row(meta["job_id"]) is None
             else:
-                assert response.json()["effective_replay_timeout_s"] == cfg.tiers["grh"].replay_timeout_s
+                ack = response.json()
+                assert ack["job_id"] == meta["job_id"]
+                assert type(ack["verification_extension_seconds"]) is int
+                assert ack["verification_extension_seconds"] == 0
+                assert ack["verification_priority"] is False
+                assert ack["effective_replay_timeout_s"] == cfg.tiers["grh"].replay_timeout_s
 
 
 @pytest.mark.asyncio

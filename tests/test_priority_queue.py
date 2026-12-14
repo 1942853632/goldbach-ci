@@ -17,7 +17,7 @@ from goldbach_ci.master.git_repo import ProofRepoManager
 from goldbach_ci.master.jwt_auth import issue_worker_jwt
 from goldbach_ci.shared.config import MasterConfig, PriorityQueueConfig, StandardFastLaneConfig, StorageConfig
 from goldbach_ci.shared.hashing import sha256_text
-from goldbach_ci.shared.protocol import JobKind, ResourceLimits, TrustLevel
+from goldbach_ci.shared.protocol import BundleProfile, JobKind, ResourceLimits, TrustLevel
 
 
 def _make_tar_gz(files: dict[str, str]) -> bytes:
@@ -40,6 +40,8 @@ def _insert_job(
     tier: str = "grh",
     priority: int = 0,
     verification_priority: bool = False,
+    verification_extension_seconds: int = 0,
+    bundle_profile: BundleProfile = BundleProfile.STANDARD,
     submitted_at: datetime | None = None,
 ) -> dict:
     ts = submitted_at or datetime.now(UTC)
@@ -68,6 +70,8 @@ def _insert_job(
         file_count=1,
         priority=priority,
         verification_priority=verification_priority,
+        verification_extension_seconds=verification_extension_seconds,
+        bundle_profile=bundle_profile,
     )
     assert created is True
     return row
@@ -177,6 +181,34 @@ def test_priority_anti_starvation_quotas_and_head_of_line_fallback(tmp_path: Pat
         store.close()
 
 
+@pytest.mark.parametrize("priority_only", [False, True])
+def test_legacy_worker_filters_paid_extensions_before_quota_fallback_limit(tmp_path: Path, priority_only: bool) -> None:
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    try:
+        def lease(worker_id: str):
+            return store.lease_next_job(
+                worker_id=worker_id, tier="grh", base_snapshot_id=None, lease_timeout_s=60,
+                max_concurrent_priority_global=2 if priority_only else 1,
+                max_concurrent_priority_per_submitter=1,
+            )
+
+        for i in range(65):
+            _insert_job(store, f"blocked_{i:02d}", priority=10)
+        assert lease("running")["job_id"] == "blocked_00"
+
+        for i in range(65):
+            _insert_job(
+                store, f"paid_{i:02d}", submitter="bob", priority=9 if priority_only else 0,
+                verification_extension_seconds=1800,
+            )
+        _insert_job(store, "compatible", submitter="carol", verification_priority=priority_only)
+
+        assert lease("legacy")["job_id"] == "compatible"
+        assert lease("legacy-idle") is None
+    finally:
+        store.close()
+
+
 def test_priority_global_quota_lets_normal_job_run(tmp_path: Path) -> None:
     store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
     try:
@@ -204,6 +236,71 @@ def test_priority_global_quota_lets_normal_job_run(tmp_path: Path) -> None:
             max_concurrent_priority_per_submitter=2,
         )
         assert j2 is not None and j2["job_id"] == "n1"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_paid_budget_is_frozen_at_startup(tmp_path: Path) -> None:
+    cfg = MasterConfig(
+        db_path=str(tmp_path / "master.sqlite"), logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+        tiers={"grh": ResourceLimits(cpus=4, memory_mb=1024, compile_timeout_s=3600, replay_timeout_s=3600)},
+    )
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    try:
+        _insert_job(store, "legacy-paid", verification_extension_seconds=1800, bundle_profile=BundleProfile.EXTENDED)
+        _insert_job(store, "retired-tier-paid", tier="retired", verification_extension_seconds=1800)
+        create_app(cfg, store=store, start_loops=False)
+        assert store.get_job_row("legacy-paid")["verification_limits_json"]
+        assert store.get_job_row("retired-tier-paid")["verification_limits_json"] is None
+        cfg.tiers["grh"].replay_timeout_s = 120
+        app = create_app(cfg, store=store, start_loops=False)
+        token = issue_worker_jwt(
+            secret=cfg.jwt_secret, worker_id="worker", tier="grh", trust=TrustLevel.TRUSTED,
+            days=7, master_url=cfg.public_url,
+        ).jwt
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+            endpoint = "/api/worker/v1/jobs/lease?wait=0"
+            compatible = {"supports_pre_replay_timeout": True, "supports_bundle_profiles": True}
+            assert (await client.post(endpoint, headers=headers, json=compatible)).status_code == 204
+            assert (await client.post(
+                "/api/worker/v1/heartbeat", headers=headers, json={"hostname": "worker"},
+            )).status_code == 200
+            with store._lock:
+                store._conn.execute("UPDATE workers SET last_heartbeat_at = 0 WHERE worker_id = ?", ("worker",))
+                store._conn.commit()
+            assert (await client.post(endpoint, headers=headers, json=compatible)).status_code == 204
+            assert not app.state.runtime.has_compatible_worker("grh")
+            assert (await client.post(
+                "/api/worker/v1/heartbeat", headers=headers, json={"hostname": "worker"},
+            )).status_code == 200
+            assert (await client.post(
+                endpoint, headers=headers, json={"supports_bundle_profiles": True},
+            )).status_code == 204
+            assert (await client.post(
+                endpoint, headers=headers, json={"supports_pre_replay_timeout": True},
+            )).status_code == 204
+            assert app.state.runtime.has_compatible_worker("grh")
+            assert not app.state.runtime.has_compatible_worker("grh", bundle_profile="extended")
+            assert not app.state.runtime.has_compatible_worker("standard")
+            response = await client.post(endpoint, headers=headers, json=compatible)
+            assert response.status_code == 200, response.text
+            assert response.json()["job_id"] == "legacy-paid"
+            limits = ResourceLimits.model_validate(response.json()["resource_limits"])
+            assert limits.replay_timeout_s == 5400
+            assert limits.pre_replay_timeout_s + limits.replay_timeout_s == limits.job_timeout_s
+            retired_token = issue_worker_jwt(
+                secret=cfg.jwt_secret, worker_id="retired-worker", tier="retired", trust=TrustLevel.TRUSTED,
+                days=7, master_url=cfg.public_url,
+            ).jwt
+            retired = {"Authorization": f"Bearer {retired_token}"}
+            assert (await client.post(
+                "/api/worker/v1/heartbeat", headers=retired, json={"hostname": "retired-worker"},
+            )).status_code == 200
+            assert (await client.post(endpoint, headers=retired, json=compatible)).status_code == 204
     finally:
         store.close()
 
@@ -387,7 +484,8 @@ async def test_verification_priority_contract_and_worker_leases(tmp_path: Path) 
         original = store.get_job_row("paid-refute")
         fast_retry = await submit("paid-refute", verification_priority=True, priority=9, tier="retired-tier")
         assert fast_retry.status_code == 200, fast_retry.text
-        assert fast_retry.json()["priority"] == 1
+        assert fast_retry.json()["priority"] == 10
+        assert original["priority"] == 10
         assert fast_retry.json()["tier"] == "grh"
         assert original["verification_priority"] == 1
         assert store.get_job_row("paid-refute") == original
@@ -405,16 +503,53 @@ async def test_verification_priority_contract_and_worker_leases(tmp_path: Path) 
             "/api/worker/v1/heartbeat", headers=worker("std-online", "standard"), json={"hostname": "std"},
         )
         assert hb.status_code == 200, hb.text
+        capabilities = await client.get("/ci/v4/capabilities", headers=web)
+        assert capabilities.json()["verification_extension_seconds"] == 0
+        unavailable = await submit("no-compatible-worker", verification_extension_seconds=1800)
+        assert unavailable.status_code == 409, unavailable.text
+        assert app.state.store.get_job_row("no-compatible-worker") is None
+
+        async def advertise(worker_id: str, tier: str, *, supported: bool = True):
+            headers = worker(worker_id, tier)
+            heartbeat = await client.post("/api/worker/v1/heartbeat", headers=headers, json={"hostname": worker_id})
+            assert heartbeat.status_code == 200, heartbeat.text
+            poll = await client.post(
+                "/api/worker/v1/jobs/lease?wait=0", headers=headers,
+                json={"supports_pre_replay_timeout": supported},
+            )
+            assert poll.status_code in (200, 204), poll.text
+
         fast = await submit("fast-paid", verification_priority=True)
         assert fast.status_code == 202, fast.text
         assert fast.json()["tier"] == "standard"
         await lease("std-online", "fast-paid", "standard")
 
         for i, job_id in enumerate([
-            "base", "official", "admin-priority", "paid-first", "paid-refute", "paid-blocked-0",
+            "base", "official", "paid-refute", "admin-priority", "paid-first", "paid-blocked-0",
             "paid-fallback", "normal-first", "normal-second",
         ]):
             await lease(f"grh-{i}", job_id)
         unchanged = app.state.store.get_job_row("already-running")
         assert unchanged["status"] == "running"
         assert unchanged["lease_token"] == running["lease_token"]
+
+        await advertise("compatible-grh", "grh")
+        assert (await client.get("/ci/v4/capabilities", headers=web)).json()["verification_extension_seconds"] == 0
+        fallback = await submit("paid-grh-fallback", verification_extension_seconds=1800)
+        assert fallback.status_code == 202, fallback.text
+        assert fallback.json()["tier"] == "grh"
+
+        await advertise("compatible-std", "standard")
+        assert (await client.get("/ci/v4/capabilities", headers=web)).json()["verification_extension_seconds"] == 1800
+        fast_extension = await submit("paid-fast-extension", verification_extension_seconds=1800)
+        assert fast_extension.status_code == 202, fast_extension.text
+        assert fast_extension.json()["tier"] == "standard"
+        assert (await client.post(
+            "/api/worker/v1/jobs/lease?wait=0", headers=worker("std-online", "standard"), json={},
+        )).status_code == 204
+
+        assert app.state.runtime.has_compatible_worker("grh")
+        store.set_worker_drain("compatible-grh", True)
+        assert not app.state.runtime.has_compatible_worker("grh")
+        await advertise("compatible-std", "standard", supported=False)
+        assert not app.state.runtime.has_compatible_worker("standard")

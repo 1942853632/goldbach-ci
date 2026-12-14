@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from goldbach_ci.master.scheduler import MasterRuntime
@@ -14,6 +15,9 @@ class _FakeStore:
     def __init__(self, pending_jobs: list[dict[str, Any]]) -> None:
         self.pending = list(pending_jobs)
         self.archived: list[tuple[str, ArchiveStatus, str | None]] = []
+
+    def freeze_legacy_verification_limits(self, limits_for: Callable[[dict[str, Any]], str | None]) -> None:
+        pass
 
     def list_pending_archives(self, limit: int = 16) -> list[dict[str, Any]]:
         return self.pending[:limit]

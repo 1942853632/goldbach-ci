@@ -76,6 +76,7 @@ class StorageBackend(ABC):
         kind: ArtifactKind = ArtifactKind.OLEAN,
         size_bytes: int | None = None,
         sha256: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant: ...
 
@@ -89,6 +90,7 @@ class StorageBackend(ABC):
         size_bytes: int,
         sha256: str,
         md5_b64: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant: ...
 
@@ -157,6 +159,7 @@ class LocalStorage(StorageBackend):
         kind: ArtifactKind = ArtifactKind.OLEAN,
         size_bytes: int | None = None,
         sha256: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant:
         exp = int(time.time()) + ttl_s
@@ -174,6 +177,7 @@ class LocalStorage(StorageBackend):
             url=url,
             size_bytes=size_bytes,
             sha256=sha256,
+            compression=compression,
             expires_at=datetime.fromtimestamp(exp, tz=UTC),
         )
 
@@ -186,6 +190,7 @@ class LocalStorage(StorageBackend):
         size_bytes: int,
         sha256: str,
         md5_b64: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant:
         exp = int(time.time()) + ttl_s
@@ -204,6 +209,7 @@ class LocalStorage(StorageBackend):
             url=url,
             size_bytes=size_bytes,
             sha256=sha256,
+            compression=compression,
             expires_at=datetime.fromtimestamp(exp, tz=UTC),
         )
 
@@ -340,6 +346,7 @@ class OssStorage(StorageBackend):
         kind: ArtifactKind = ArtifactKind.OLEAN,
         size_bytes: int | None = None,
         sha256: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant:
         fk = self._full_key(key)
@@ -352,6 +359,7 @@ class OssStorage(StorageBackend):
             url=url,
             size_bytes=size_bytes,
             sha256=sha256,
+            compression=compression,
             expires_at=datetime.fromtimestamp(exp, tz=UTC),
         )
 
@@ -364,6 +372,7 @@ class OssStorage(StorageBackend):
         size_bytes: int,
         sha256: str,
         md5_b64: str | None = None,
+        compression: str = "",
         ttl_s: int = 300,
     ) -> PresignedGrant:
         fk = self._full_key(key)
@@ -386,6 +395,7 @@ class OssStorage(StorageBackend):
             headers=headers,
             size_bytes=size_bytes,
             sha256=sha256,
+            compression=compression,
             expires_at=datetime.fromtimestamp(exp, tz=UTC),
         )
 

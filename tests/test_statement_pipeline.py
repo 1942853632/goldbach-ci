@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import subprocess
+import tarfile
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -61,10 +64,126 @@ def _make_master_cfg(
     return cfg
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["invalid_meta", "capacity", "oversized"])
+async def test_paid_rejection_survives_reopen_and_blocks_both_ingress_routes(tmp_path: Path, case: str) -> None:
+    cfg = _make_master_cfg(tmp_path)
+    cfg.tiers["standard"].job_timeout_s = 360
+    app = create_app(cfg, start_loops=False)
+    headers = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    meta = _stmt_meta("durable-paid-rejection", imports=[])
+    if case == "invalid_meta":
+        rejected_meta = dict(meta, verification_priority="yes", verification_extension_seconds=5)
+        status, code = 422, "invalid_meta_json"
+        files = None
+    else:
+        entry = "lean/Conjectures/Test/StmtCheck.lean"
+        source = b"theorem Conjectures.Test.StmtCheck : True := trivial\n"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(entry)
+            info.size = len(source)
+            tf.addfile(info, io.BytesIO(source))
+        rejected_meta = dict(meta, kind="verify_proof", entry_file=entry, verification_extension_seconds=1800)
+        if case == "capacity":
+            status, code = 409, "verification_extension_exceeds_limit"
+            archive = buf.getvalue()
+        else:
+            from goldbach_ci.shared.policy import BUNDLE_LIMITS
+            from goldbach_ci.shared.protocol import BundleProfile
+
+            status, code = 413, "archive_too_large"
+            archive = b"x" * (BUNDLE_LIMITS[BundleProfile.STANDARD].max_archive_bytes + 1)
+        files = {"bundle": ("bundle.tar.gz", archive, "application/gzip")}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        rejected = await client.post("/ci/v4/paid-jobs", data={"meta": json.dumps(rejected_meta)}, files=files, headers=headers)
+        assert rejected.status_code == status, rejected.text
+        body = rejected.json()
+        assert body["code"] == code
+        assert body["job_id"] == meta["job_id"]
+        assert body["paid_dispatch_rejected"] is True
+    app.state.store.close()
+
+    app = create_app(cfg, start_loops=False)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        for route in ("jobs", "paid-jobs"):
+            retry = await client.post(f"/ci/v4/{route}", data={"meta": json.dumps(meta)}, headers=headers)
+            assert retry.status_code == status, retry.text
+            assert retry.json() == body
+        assert app.state.store.get_job_row(meta["job_id"]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_wins", [False, True])
+@pytest.mark.parametrize("same_entitlement", [False, True])
+async def test_paid_rejection_and_legacy_creation_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, job_wins: bool, same_entitlement: bool,
+) -> None:
+    from goldbach_ci.master import routes_web
+
+    cfg = _make_master_cfg(tmp_path)
+    app = create_app(cfg, start_loops=False)
+    rejecting_app = create_app(cfg, start_loops=False)
+    headers = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    meta = _stmt_meta("racing-paid-rejection", imports=[])
+    entry = "lean/Conjectures/Test/StmtCheck.lean"
+    source = b"theorem Conjectures.Test.StmtCheck : True := trivial\n"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(entry)
+        info.size = len(source)
+        tf.addfile(info, io.BytesIO(source))
+    valid = dict(meta, kind="verify_proof", entry_file=entry)
+    rejected = dict(valid, verification_priority=not same_entitlement)
+    validation_paused = threading.Event()
+    validation_resumed = threading.Event()
+    validate_bundle = routes_web.validate_bundle
+    valid_bytes = buf.getvalue()
+
+    def controlled_validation(raw_archive, **kwargs):
+        if (raw_archive == valid_bytes) != job_wins:
+            validation_paused.set()
+            assert validation_resumed.wait(5)
+        return validate_bundle(raw_archive, **kwargs)
+
+    monkeypatch.setattr(routes_web, "validate_bundle", controlled_validation)
+    async with (
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as legacy,
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=rejecting_app), base_url="http://testserver") as paid,
+    ):
+        async def submit(client, route, payload, raw):
+            return await client.post(f"/ci/v4/{route}", data={"meta": json.dumps(payload)},
+                                     files={"bundle": ("bundle.tar.gz", raw, "application/gzip")}, headers=headers)
+
+        create = (legacy, "jobs", valid, valid_bytes)
+        reject = (paid, "paid-jobs", rejected, b"invalid archive")
+        first = asyncio.create_task(submit(*(reject if job_wins else create)))
+        try:
+            assert await asyncio.to_thread(validation_paused.wait, 5)
+            winner = await submit(*(create if job_wins else reject))
+        finally:
+            validation_resumed.set()
+            loser = await first
+
+    if job_wins:
+        assert winner.status_code == 202, winner.text
+        assert loser.status_code == (200 if same_entitlement else 409), loser.text
+        assert loser.json()["job_id"] == meta["job_id"]
+        assert loser.json()["verification_priority"] is False
+        assert "paid_dispatch_rejected" not in loser.json()
+        if not same_entitlement:
+            assert loser.json()["code"] == "verification_priority_conflict"
+    else:
+        assert winner.status_code == loser.status_code == 422
+        assert winner.json() == loser.json()
+        assert loser.json()["paid_dispatch_rejected"] is True
+        assert app.state.store.get_job_row(meta["job_id"]) is None
+
+
 def test_resolve_statement_imports_validation_and_dag() -> None:
     graph = {
-        "Conjectures.TwinPrimes.Aux": ["Mathlib"],
-        "Conjectures.TwinPrimes.ChenTailGrh": ["Mathlib", "Conjectures.TwinPrimes.Aux"],
+        "Conjectures.TwinPrimes.AuxLemma": ["Mathlib"],
+        "Conjectures.TwinPrimes.ChenTailGrh": ["Mathlib", "Conjectures.TwinPrimes.AuxLemma"],
         "Conjectures.Cuts.GrhHelper": ["Mathlib", "Main"],
         "Conjectures.Cuts.RefuteGrh": ["Mathlib", "Conjectures.Cuts.GrhHelper"],
     }
@@ -85,8 +204,8 @@ def test_resolve_statement_imports_validation_and_dag() -> None:
     assert r_comm.has_community_deps
     assert not r_comm.uses_grh
     assert r_comm.external_dag == {
-        "Conjectures.TwinPrimes.ChenTailGrh": ["Conjectures.TwinPrimes.Aux"],
-        "Conjectures.TwinPrimes.Aux": [],
+        "Conjectures.TwinPrimes.ChenTailGrh": ["Conjectures.TwinPrimes.AuxLemma"],
+        "Conjectures.TwinPrimes.AuxLemma": [],
     }
 
     r_trans_grh = resolve_statement_imports(["Mathlib", "Conjectures.Cuts.RefuteGrh"], graph)
@@ -148,8 +267,8 @@ async def test_check_statement_enqueue_422_vs_503_and_tier_routing(tmp_path: Pat
         repo.set_static_snapshot(
             sha_v1,
             {
-                "Conjectures.TwinPrimes.Aux": b"import Mathlib\ndef aux : Nat := 1\n",
-                "Conjectures.TwinPrimes.ChenTailGrh": b"import Mathlib\nimport Conjectures.TwinPrimes.Aux\n",
+                "Conjectures.TwinPrimes.AuxLemma": b"import Mathlib\ndef aux : Nat := 1\n",
+                "Conjectures.TwinPrimes.ChenTailGrh": b"import Mathlib\nimport Conjectures.TwinPrimes.AuxLemma\n",
                 "Conjectures.Cuts.RefuteGrh": b"import Mathlib\nimport Main\n",
             },
         )
@@ -199,7 +318,7 @@ async def test_check_statement_enqueue_422_vs_503_and_tier_routing(tmp_path: Pat
         assert body_comm["tier"] == "standard"
         assert body_comm["uses_grh"] is False
         assert sorted(body_comm["external_imports"]) == [
-            "Conjectures.TwinPrimes.Aux",
+            "Conjectures.TwinPrimes.AuxLemma",
             "Conjectures.TwinPrimes.ChenTailGrh",
         ]
 
@@ -223,8 +342,8 @@ async def test_route_all_to_grh_routes_community_statement_to_grh_and_keeps_pure
     repo.set_static_snapshot(
         "e" * 40,
         {
-            "Conjectures.TwinPrimes.Aux": b"import Mathlib\ndef aux : Nat := 1\n",
-            "Conjectures.TwinPrimes.ChenTailGrh": b"import Mathlib\nimport Conjectures.TwinPrimes.Aux\n",
+            "Conjectures.TwinPrimes.AuxLemma": b"import Mathlib\ndef aux : Nat := 1\n",
+            "Conjectures.TwinPrimes.ChenTailGrh": b"import Mathlib\nimport Conjectures.TwinPrimes.AuxLemma\n",
         },
     )
     app = create_app(cfg, repo=repo, start_loops=False)
@@ -512,8 +631,8 @@ async def test_statement_dep_backfill_even_on_rejection_and_reuse_on_second_work
     repo.set_static_snapshot(
         sha_v1,
         {
-            "Conjectures.TwinPrimes.Aux": b"import Mathlib\ndef aux : Nat := 1\n",
-            "Conjectures.TwinPrimes.Sieve": b"import Mathlib\nimport Conjectures.TwinPrimes.Aux\n",
+            "Conjectures.TwinPrimes.AuxLemma": b"import Mathlib\ndef aux : Nat := 1\n",
+            "Conjectures.TwinPrimes.Sieve": b"import Mathlib\nimport Conjectures.TwinPrimes.AuxLemma\n",
         },
     )
     app = create_app(cfg, repo=repo, start_loops=False)
@@ -563,13 +682,13 @@ async def test_statement_dep_backfill_even_on_rejection_and_reuse_on_second_work
     async def _fake_check_stmt_reject(**kwargs: Any) -> LeckOutcome:
         # Verify community .oleans are already materialized in out_root
         out_root = kwargs["out_root"]
-        assert (out_root / "Conjectures" / "TwinPrimes" / "Aux.olean").is_file()
+        assert (out_root / "Conjectures" / "TwinPrimes" / "AuxLemma.olean").is_file()
         assert (out_root / "Conjectures" / "TwinPrimes" / "Sieve.olean").is_file()
         return LeckOutcome(Verdict.REJECTED, "statement_type_error", "unknown identifier 'badSym'", replay_ms=25, peak_mem_mb=200.0)
 
     async def _fake_check_stmt_accept(**kwargs: Any) -> LeckOutcome:
         out_root = kwargs["out_root"]
-        assert (out_root / "Conjectures" / "TwinPrimes" / "Aux.olean").is_file()
+        assert (out_root / "Conjectures" / "TwinPrimes" / "AuxLemma.olean").is_file()
         assert (out_root / "Conjectures" / "TwinPrimes" / "Sieve.olean").is_file()
         return LeckOutcome(Verdict.ACCEPTED, replay_ms=20, peak_mem_mb=180.0)
 

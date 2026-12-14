@@ -326,6 +326,7 @@ class SandboxRunner:
         deadline_fn: Callable[[], float] | None = None,
         on_stdout_line: Callable[[str], None] | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
+        on_started: Callable[[float], None] | None = None,
     ) -> ExecResult:
         observe_cpu = sandbox_cpu_observer.get()
         await asyncio.to_thread(self.ensure_pool_limits, limits)
@@ -339,9 +340,18 @@ class SandboxRunner:
             cpus_override=cpus_override,
             memory_mb_override=memory_mb_override,
         )
+        ready_marker = None
+        if unit and on_started is not None:
+            token = f"gbci-replay-ready-{uuid.uuid4().hex}"
+            ready_marker = f"{token}\n".encode("ascii")
+            # Emit readiness inside the service, immediately before exec. ExecStart turns $$ into
+            # literal shell dollars without requiring systemd-run --expand-environment=no (v254+).
+            full_cmd = [*full_cmd[: len(full_cmd) - len(cmd)], "/bin/sh", "-c", 'echo "$$0" && exec "$$@"', token, *cmd]
         t0 = time.monotonic()
         parent_slice_cg = _slice_cgroup_dir(self.effective_slice or "system.slice") if unit else None
         parent_oom_before = _read_cgroup_oom_count(parent_slice_cg / "memory.events") if parent_slice_cg else 0
+        if deadline_fn is not None and time.monotonic() > deadline_fn():
+            return ExecResult(-1, "", "", 0.0, 0.0, timed_out=True)
         proc = await asyncio.create_subprocess_exec(
             *full_cmd,
             cwd=str(cwd),
@@ -350,11 +360,16 @@ class SandboxRunner:
             stderr=asyncio.subprocess.PIPE,
         )
 
+        started_at = time.monotonic()
+        timed_out = deadline_fn is not None and started_at > deadline_fn()
+        if ready_marker is None and on_started is not None and not timed_out:
+            on_started(started_at)
+            t0 = started_at
+
         peak_total_bytes = 0
         peak_ram_bytes = 0
         peak_swap_bytes = 0
         oom_detected = False
-        timed_out = False
         cancelled = False
         cgroup_dir = (parent_slice_cg / f"{unit}.service") if (unit and parent_slice_cg is not None) else None
         run_key = unit or f"proc-{proc.pid}-{uuid.uuid4().hex[:6]}"
@@ -370,9 +385,11 @@ class SandboxRunner:
                 observed_cpu_us = usage_us
             return usage_us
 
+        def current_deadline() -> float:
+            return deadline_fn() if deadline_fn is not None else t0 + timeout_s
+
         async def monitor_proc() -> None:
             nonlocal peak_total_bytes, peak_ram_bytes, peak_swap_bytes, oom_detected, timed_out, cancelled
-            deadline = t0 + timeout_s
             prev_cpu_us: int | None = None
             prev_cpu_ts: float | None = None
             prev_proc_cpu_s: float | None = None
@@ -444,8 +461,7 @@ class SandboxRunner:
                     cancelled = True
                     await asyncio.to_thread(_terminate, proc.pid, unit)
                     return
-                cur_deadline = deadline_fn() if deadline_fn is not None else deadline
-                if now_mono >= cur_deadline:
+                if timed_out or now_mono >= current_deadline():
                     timed_out = True
                     await asyncio.to_thread(_terminate, proc.pid, unit)
                     return
@@ -454,15 +470,28 @@ class SandboxRunner:
         async def _drain_stream(
             stream: asyncio.StreamReader | None,
             on_line: Callable[[str], None] | None,
+            marker: bytes | None = None,
         ) -> bytes:
+            nonlocal t0, timed_out
             if stream is None:
                 return b""
             chunks: list[bytes] = []
             pending = bytearray()
-            while True:
-                data = await stream.read(65536)
-                if not data:
-                    break
+            prefix = b""
+            if marker is not None:
+                try:
+                    prefix = await stream.readexactly(len(marker))
+                except asyncio.IncompleteReadError as exc:
+                    prefix = exc.partial
+                if prefix == marker:
+                    prefix = b""
+                    now = time.monotonic()
+                    timed_out |= now >= current_deadline()
+                    if not timed_out and not cancelled and on_started is not None:
+                        on_started(now)
+                        t0 = now
+            while data := prefix or await stream.read(65536):
+                prefix = b""
                 chunks.append(data)
                 if on_line is not None:
                     pending.extend(data)
@@ -488,14 +517,16 @@ class SandboxRunner:
 
         mon = asyncio.create_task(monitor_proc())
         try:
-            if on_stdout_line is None and on_stderr_line is None:
+            if on_stdout_line is None and on_stderr_line is None and ready_marker is None:
                 out_b, err_b = await proc.communicate()
             else:
                 out_b, err_b, _ = await asyncio.gather(
-                    _drain_stream(proc.stdout, on_stdout_line),
+                    _drain_stream(proc.stdout, on_stdout_line, ready_marker),
                     _drain_stream(proc.stderr, on_stderr_line),
                     proc.wait(),
                 )
+            finished_at = time.monotonic()
+            timed_out |= not cancelled and deadline_fn is not None and finished_at > deadline_fn()
         finally:
             self._active_sandboxes.pop(run_key, None)
             mon.cancel()
@@ -509,7 +540,7 @@ class SandboxRunner:
                 pass
 
         rc = proc.returncode if proc.returncode is not None else -1
-        wall_s = round(time.monotonic() - t0, 3)
+        wall_s = round(finished_at - t0, 3)
 
         systemd_result = ""
         killed_signal: int | None = None

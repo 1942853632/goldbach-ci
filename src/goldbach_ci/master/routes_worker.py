@@ -80,17 +80,9 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             jrow = master_store.get_job_row(aj.job_id)
             if jrow is None or jrow.get("lease_token") != aj.lease_token or jrow.get("worker_id") != claims.sub:
                 continue
-            ec = int(jrow.get("extra_compile_timeout_s") or 0)
-            er = int(jrow.get("extra_replay_timeout_s") or 0)
-            if ec > 0 or er > 0:
-                active_job_limits[aj.job_id] = runtime.effective_limits(
-                    claims.tier,
-                    req.worker_cpu_limit,
-                    req.worker_mem_limit_mb,
-                    submitter=str(jrow.get("submitter") or ""),
-                    extra_compile_timeout_s=ec,
-                    extra_replay_timeout_s=er,
-                    verification_extension_seconds=int(jrow["verification_extension_seconds"]),
+            if jrow["extra_compile_timeout_s"] or jrow["extra_replay_timeout_s"] or jrow["verification_limits_json"]:
+                active_job_limits[aj.job_id] = runtime.job_limits(
+                    jrow, req.worker_cpu_limit, req.worker_mem_limit_mb, worker_tier=claims.tier,
                 )
         target_snap = master_store.get_target_base_snapshot()
         if target_snap is not None and req.base_snapshot_id != target_snap.snapshot_id:
@@ -123,12 +115,15 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         wait: int = Query(default=20, ge=0, le=30),
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> Response:
+        runtime.record_worker_lease_capabilities(claims, req)
         row = await runtime.wait_for_lease(
             worker_id=claims.sub,
             tier=claims.tier,
             base_snapshot_id=req.base_snapshot_id,
             wait_seconds=wait,
             supports_bundle_profiles=req.supports_bundle_profiles,
+            supports_pre_replay_timeout=req.supports_pre_replay_timeout,
+            worker_claims=claims,
         )
         if row is None:
             return Response(status_code=204)
@@ -143,15 +138,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             )
             bundle_url = grant.url
 
-        limits = runtime.effective_limits(
-            claims.tier,
-            req.max_cpus,
-            req.max_memory_mb,
-            submitter=str(row.get("submitter") or ""),
-            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
-            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
-            verification_extension_seconds=int(row["verification_extension_seconds"]),
-        )
+        limits = runtime.job_limits(row, req.max_cpus, req.max_memory_mb, worker_tier=claims.tier)
         lease_exp = datetime.fromtimestamp(float(row["lease_expires_at"]), tz=UTC)
         resp = WorkerLeaseResponse(
             job_id=row["job_id"],
@@ -222,6 +209,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                         kind=item.kind,
                         size_bytes=int(cached["size_bytes"]),
                         sha256=cached["sha256"],
+                        compression=str(cached.get("compression") or ""),
                         ttl_s=cfg.storage.presign_ttl_seconds,
                     )
                 )
@@ -237,6 +225,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                                 kind=ArtifactKind.LECK_RECORD,
                                 size_bytes=int(leck_cached["size_bytes"]),
                                 sha256=leck_cached["sha256"],
+                                compression=str(leck_cached.get("compression") or ""),
                                 ttl_s=cfg.storage.presign_ttl_seconds,
                             )
                         )
@@ -407,22 +396,28 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         failed: list[str] = []
         sem = asyncio.Semaphore(16)
 
-        async def _verify_item(item: Any) -> tuple[Any, str, str, bool]:
+        async def _verify_item(item: Any) -> tuple[Any, str, str, str, bool]:
             mod_name = item.module or row["module"]
-            skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)
+            comp = str(getattr(item, "compression", "") or "")
+            if not comp and item.kind == ArtifactKind.LECK_RECORD:
+                comp = "gzip:1"
+            if comp.startswith("zstd"):
+                skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module, compression=comp)
+            else:
+                skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)
             async with sem:
                 try:
                     exists, size = await master_storage.head(skey)
                 except Exception as exc:
                     LOG.warning("HEAD failed during cache-uploaded for %s (%s): %s", skey, job_id, exc)
-                    return item, mod_name, skey, False
-            return item, mod_name, skey, bool(exists and size == item.size_bytes)
+                    return item, mod_name, skey, comp, False
+            return item, mod_name, skey, comp, bool(exists and size == item.size_bytes)
 
         is_conflict_job = row.get("archive_status") == ArchiveStatus.CONFLICT.value
         conflict_delete_keys: list[str] = []
         to_register: list[dict[str, Any]] = []
         results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))
-        for item, mod_name, skey, ok in results:
+        for item, mod_name, skey, comp, ok in results:
             if not ok:
                 failed.append(item.cache_key)
                 continue
@@ -441,6 +436,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     "storage_key": skey,
                     "size_bytes": item.size_bytes,
                     "sha256": item.sha256,
+                    "compression": comp,
                 }
             )
         if to_register:

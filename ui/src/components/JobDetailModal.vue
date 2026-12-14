@@ -36,9 +36,36 @@ const emit = defineEmits<{
   close: [];
   updated: [job: JobDetail];
   refreshCluster: [];
-  cancelJob: [jobId: string];
+  cancelJob: [jobId: string, reason: string];
   copyText: [text: string, key: string];
 }>();
+
+const CANCEL_PRESETS = [
+  {
+    label: "未优化超时风险",
+    reason:
+      "管理员取消：当前提交未经优化（经线性外推将超过 CI 预算）。建议：1) 优先使用 decide +kernel 替代 decide / by reduce; rfl，避免 AST 与 .olean 体积膨胀；2) 压缩串行依赖链深度以提高多核并行度；3) 优先拆解子命题或复用已归档引理后重新提交。",
+  },
+  {
+    label: "非内核 decide / 串行 DAG",
+    reason:
+      "管理员取消：检测到深串行依赖链或大量非内核 decide，编译/重放耗时过高。请将可并行模块扁平化并改用 decide +kernel 后重新提交。",
+  },
+  {
+    label: "AST / .olean 膨胀",
+    reason:
+      "管理员取消：检测到 by reduce; rfl 或大项展开导致 .olean 与内存严重膨胀。请改用反射 + decide +kernel 精简证明项后重新提交。",
+  },
+  {
+    label: "重复提交 / 已有归档",
+    reason:
+      "管理员取消：目标命题已有完成或归档提交，无需重复排队，请拉取最新主分支并转向其他开放任务。",
+  },
+];
+
+const showCancelPanel = ref(false);
+const cancelReason = ref("");
+const cancelBusy = ref(false);
 
 const logContent = ref("");
 const logOffset = ref(0);
@@ -101,6 +128,18 @@ function resetLogState() {
   logSearch.value = "";
   logErrorsOnly.value = false;
   jobBoostMsg.value = null;
+  showCancelPanel.value = false;
+  cancelReason.value = "";
+  cancelBusy.value = false;
+}
+
+function submitCancel() {
+  if (cancelBusy.value) return;
+  cancelBusy.value = true;
+  const reason = cancelReason.value.trim() || "cancelled by admin";
+  emit("cancelJob", props.job.job_id, reason);
+  showCancelPanel.value = false;
+  cancelBusy.value = false;
 }
 
 watch(
@@ -224,9 +263,9 @@ onUnmounted(() => {
           <button
             v-if="authed && ['queued', 'running'].includes(job.status)"
             class="btn danger sm"
-            @click="emit('cancelJob', job.job_id)"
+            @click="showCancelPanel = !showCancelPanel"
           >
-            取消作业
+            {{ showCancelPanel ? "收起取消面板" : "取消作业" }}
           </button>
           <button class="btn secondary sm" @click="fetchLogChunk"><RefreshCw :size="13" />刷新日志</button>
           <button class="btn secondary sm" @click="emit('close')"><X :size="14" />关闭 (Esc)</button>
@@ -266,6 +305,43 @@ onUnmounted(() => {
         </div>
 
         <div v-if="job.diagnostic" class="error-banner mono">{{ job.diagnostic }}</div>
+
+        <!-- Admin Cancel With Feedback Panel -->
+        <div
+          v-if="showCancelPanel && authed && ['queued', 'running'].includes(job.status)"
+          class="card"
+          style="margin-bottom: 14px; padding: 12px 14px; border-color: rgba(239, 68, 68, 0.55)"
+        >
+          <div class="row-between" style="margin-bottom: 8px; gap: 8px; flex-wrap: wrap">
+            <span style="font-weight: 600; color: var(--err)">取消作业并回传原因 / 优化建议</span>
+            <span class="sub" style="margin: 0">将写入作业日志并作为 diagnostic 回传至主站与 CLI（无需封禁）</span>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px">
+            <button
+              v-for="p in CANCEL_PRESETS"
+              :key="p.label"
+              type="button"
+              class="btn secondary sm"
+              @click="cancelReason = p.reason"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+          <textarea
+            v-model="cancelReason"
+            class="input"
+            rows="3"
+            maxlength="2000"
+            style="width: 100%; resize: vertical; font-size: 12px"
+            placeholder="填写取消原因与优化指导（留空默认 cancelled by admin）..."
+          ></textarea>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px">
+            <button type="button" class="btn secondary sm" @click="showCancelPanel = false">放弃</button>
+            <button type="button" class="btn danger sm" :disabled="cancelBusy" @click="submitCancel">
+              确认取消并回传原因
+            </button>
+          </div>
+        </div>
 
         <!-- Effective Timeout Budget & Live Admin Boost Panel -->
         <div

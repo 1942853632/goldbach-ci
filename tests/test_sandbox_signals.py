@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -169,6 +171,107 @@ def test_build_command_omits_collect_on_linux(tmp_path: Path) -> None:
     assert "--wait" in cmd
     assert "--quiet" in cmd
     assert "--property=LimitFSIZE=1073741824" in cmd
+
+
+@pytest.mark.parametrize("finish", [49.9, 50.1])
+async def test_sandbox_checks_deadline_even_if_process_exits_between_polls(tmp_path, monkeypatch, finish):
+    from goldbach_ci.worker import sandbox as sandbox_mod
+
+    now = 40.0
+
+    class Process:
+        pid = 123
+        returncode = None
+
+        async def communicate(self):
+            nonlocal now
+            now = finish
+            self.returncode = 0
+            return b"verified", b""
+
+    monkeypatch.setattr(sandbox_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(sandbox_mod.asyncio, "create_subprocess_exec", AsyncMock(return_value=Process()))
+    result = await SandboxRunner(mode="subprocess").run(
+        ["leck", "match"], cwd=tmp_path, env={},
+        limits=ResourceLimits(cpus=1, memory_mb=256, compile_timeout_s=30, replay_timeout_s=30),
+        timeout_s=30, deadline_fn=lambda: 50.0,
+    )
+
+    assert result.timed_out == (finish > 50)
+
+
+@pytest.mark.parametrize(
+    "ready,finish,expected_start,timed_out",
+    [(46.0, 52.0, [46.0], False), (46.0, 53.1, [46.0], True), (50.1, 50.2, [], True), (None, 51.0, [], True)],
+)
+async def test_systemd_replay_starts_at_service_marker(tmp_path, monkeypatch, ready, finish, expected_start, timed_out):
+    from goldbach_ci.worker import sandbox as sandbox_mod
+
+    now = 40.0
+    started = []
+    started_before_service = []
+    lines = []
+    release = asyncio.Event()
+
+    class Process:
+        pid = 123
+        returncode = None
+        stdout = asyncio.StreamReader()
+        stderr = asyncio.StreamReader()
+
+        async def communicate(self):
+            await self.wait()
+            return await self.stdout.read(), await self.stderr.read()
+
+        async def wait(self):
+            await release.wait()
+            return self.returncode
+
+    proc = Process()
+
+    async def spawn(*cmd, **kwargs):
+        async def service():
+            nonlocal now
+            await asyncio.sleep(0)
+            started_before_service.extend(started)
+            if ready is not None:
+                now = ready
+                token = cmd[cmd.index("--") + 4] if "/bin/sh" in cmd else "gbci-replay-ready"
+                proc.stdout.feed_data(f"{token}\nverified\n".encode())
+                await asyncio.sleep(0)
+            else:
+                proc.stdout.feed_data(b"gbci-replay-ready\n")
+            now = finish
+            proc.returncode = 0 if ready is not None else 1
+            proc.stdout.feed_eof()
+            proc.stderr.feed_eof()
+            release.set()
+
+        asyncio.create_task(service())
+        return proc
+
+    monkeypatch.setattr(sandbox_mod, "platform", SimpleNamespace(system=lambda: "Linux"))
+    monkeypatch.setattr(sandbox_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(sandbox_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(sandbox_mod, "_inspect_and_cleanup_systemd_unit", lambda unit: ("", None))
+    result = await SandboxRunner().run(
+        ["leck", "match"], cwd=tmp_path, env={},
+        limits=ResourceLimits(cpus=1, memory_mb=256, compile_timeout_s=30, replay_timeout_s=30),
+        timeout_s=30, deadline_fn=lambda: min(started[0] + 30, 53.0) if started else 50.0,
+        on_started=started.append, on_stdout_line=lines.append,
+    )
+
+    assert started_before_service == []
+    assert started == expected_start
+    assert result.timed_out == timed_out
+    if ready is not None:
+        assert result.stdout == "verified\n"
+        assert lines == ["verified"]
+    else:
+        assert result.stdout == "gbci-replay-ready\n"
+        assert lines == ["gbci-replay-ready"]
+    if expected_start:
+        assert result.wall_s == pytest.approx(finish - ready)
 
 
 @pytest.mark.asyncio

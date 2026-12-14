@@ -132,15 +132,7 @@ class MasterContext:
         )
 
     async def attach_detail_points(self, detail: JobDetailResponse) -> JobDetailResponse:
-        limits = self.runtime.effective_limits(
-            detail.tier,
-            None,
-            None,
-            submitter=detail.submitter,
-            extra_compile_timeout_s=detail.extra_compile_timeout_s,
-            extra_replay_timeout_s=detail.extra_replay_timeout_s,
-            verification_extension_seconds=detail.verification_extension_seconds,
-        )
+        limits = self.runtime.job_limits(self.store.get_job_row(detail.job_id))
         upd: dict[str, Any] = {
             "effective_compile_timeout_s": limits.compile_timeout_s,
             "effective_replay_timeout_s": limits.replay_timeout_s,
@@ -188,6 +180,11 @@ class MasterContext:
 
         tier = str(existing["tier"])
         max_ec, max_er = self.runtime.tier_timeout_boost_bounds(tier, pol)
+        if existing["verification_limits_json"]:
+            limits = self.runtime.job_limits(existing)
+            # A lowered ceiling never revokes accepted time or an existing boost.
+            max_ec = existing["extra_compile_timeout_s"] + max(0, pol.max_compile_timeout_s - limits.compile_timeout_s)
+            max_er = existing["extra_replay_timeout_s"] + max(0, pol.max_replay_timeout_s - limits.replay_timeout_s)
         row, applied, idem_replay, err_code, err_msg = self.store.apply_job_timeout_boost(
             job_id=job_id,
             source=source,
@@ -211,15 +208,7 @@ class MasterContext:
             )
             raise HTTPException(status_code=status_code, detail={"code": err_code, "message": err_msg})
 
-        limits = self.runtime.effective_limits(
-            row["tier"],
-            None,
-            None,
-            submitter=str(row.get("submitter") or ""),
-            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
-            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
-            verification_extension_seconds=int(row["verification_extension_seconds"]),
-        )
+        limits = self.runtime.job_limits(row)
         return JobTimeoutBoostResponse(
             job_id=row["job_id"],
             status=JobStatus(row["status"]),

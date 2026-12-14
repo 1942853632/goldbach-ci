@@ -450,11 +450,12 @@ def export_module_leck_bundle_to_file(
     dst_path: Path,
     *,
     compresslevel: int = 1,
+    zstd_level: int = 0,
     out_manifest: list[str] | None = None,
     record_index: dict[str, tuple[Path, dict]] | None = None,
     record_key: str | None = None,
 ) -> int | None:
-    """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, fast gzip)."""
+    """Stream-package a verified module's Leck record + object directly to disk (O(1) RAM, gzip or zstd)."""
     objects_dir = leck_store_dir / "objects"
     if not objects_dir.is_dir():
         return None
@@ -486,9 +487,14 @@ def export_module_leck_bundle_to_file(
         return ti
 
     try:
-        with tarfile.open(tmp_path, mode="w:gz", compresslevel=compresslevel) as tf:
-            tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
-            tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
+        if zstd_level > 0:
+            with tarfile.open(tmp_path, mode="w:zst", level=zstd_level) as tf:
+                tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
+                tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
+        else:
+            with tarfile.open(tmp_path, mode="w:gz", compresslevel=compresslevel) as tf:
+                tf.add(rec_path, arcname=f"records/{rec_path.name}", filter=_normalize)
+                tf.add(obj_path, arcname=f"objects/{obj_sha}", filter=_normalize)
         if os.name == "posix":
             os.chmod(tmp_path, 0o444)
         size = tmp_path.stat().st_size
@@ -639,7 +645,7 @@ def install_leck_bundle_manifest(leck_store_dir: Path, bundle_bytes: bytes) -> l
     extracted_objects: dict[str, bytes] = {}
     extracted_records: dict[str, bytes] = {}
     try:
-        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
+        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:*") as tf:
             for member in tf.getmembers():
                 if not member.isfile() or member.issym() or member.islnk():
                     return None
@@ -735,7 +741,7 @@ def install_leck_bundle_manifest_from_file(leck_store_dir: Path, bundle_path: Pa
                 pass
 
     try:
-        with tarfile.open(bundle_path, mode="r:gz") as tf:
+        with tarfile.open(bundle_path, mode="r:*") as tf:
             for member in tf:
                 if not member.isfile() or member.issym() or member.islnk():
                     _cleanup_staged()
@@ -905,6 +911,8 @@ class LeckRunner:
         precomputed_olean_digests: Mapping[str, OleanPartDigest] | None = None,
         cache_key_by_module: Mapping[str, str] | None = None,
         on_olean_hashed: Callable[[str, str, int], object] | None = None,
+        preparation_deadline_fn: Callable[[], float] | None = None,
+        start_replay: Callable[[float], None] | None = None,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
@@ -1033,9 +1041,20 @@ class LeckRunner:
 
         if stage_fn is not None and len(mod_names) > 1:
             stage_fn(f"hashing {len(mod_names)} modules for leck")
-        baseline_mods, uses_grh, prepared_mod_count, parts_reused, parts_hashed, prep_wall_s = await asyncio.to_thread(
-            _prepare_manifest_sync
-        )
+        def preparation_timeout() -> LeckOutcome:
+            return LeckOutcome(Verdict.ERROR, "pre_replay_timeout", "preparation budget exhausted before leck match")
+
+        if preparation_deadline_fn is None:
+            prepared = await asyncio.to_thread(_prepare_manifest_sync)
+        else:
+            remaining = preparation_deadline_fn() - time.monotonic()
+            if remaining <= 0:
+                return preparation_timeout()
+            try:
+                prepared = await asyncio.wait_for(asyncio.to_thread(_prepare_manifest_sync), timeout=remaining)
+            except TimeoutError:
+                return preparation_timeout()
+        baseline_mods, uses_grh, prepared_mod_count, parts_reused, parts_hashed, prep_wall_s = prepared
         if prepared_mod_count > 1 or prep_wall_s >= 1.0:
             log_fn(
                 f"[LECK] Prepared {prepared_mod_count} modules for replay "
@@ -1049,7 +1068,11 @@ class LeckRunner:
         frozen_goal_id: str | None = None
         needs_goal_id = any((not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports)
         if needs_goal_id:
-            goal_budget = max(1.0, min(current_deadline() - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
+            goal_deadline = (preparation_deadline_fn or current_deadline)()
+            remaining = goal_deadline - time.monotonic()
+            if preparation_deadline_fn is not None and remaining <= 0:
+                return preparation_timeout()
+            goal_budget = max(1.0, min(remaining, float(max(limits.statement_timeout_s, 300))))
             log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
             goal_out = await self.check_statement(
                 statement_text=effective_stmt,
@@ -1065,6 +1088,7 @@ class LeckRunner:
                 cancel_event=cancel_event,
                 timeout_s=goal_budget,
                 stage_fn=stage_fn,
+                deadline_fn=preparation_deadline_fn,
             )
             max_peak_mem_mb = max(max_peak_mem_mb, goal_out.peak_mem_mb)
             max_peak_ram_mb = max(max_peak_ram_mb, goal_out.peak_ram_mb)
@@ -1101,8 +1125,17 @@ class LeckRunner:
         use_progress = supports_leck_progress_jsonl(self.leck_bin)
         verified_sub_modules: set[str] | None = set() if (use_progress and submission_modules is not None) else None
 
+        replay_started = start_replay is None
+
+        def on_started(now: float) -> None:
+            nonlocal t0, replay_started
+            if start_replay is not None:
+                start_replay(now)
+                t0 = now
+                replay_started = True
+
         for rung_idx, (eff_j, eff_t) in enumerate(ladder):
-            remaining_s = current_deadline() - time.monotonic()
+            remaining_s = current_deadline() - time.monotonic() if replay_started else effective_timeout
             if remaining_s <= 0:
                 replay_ms = int((time.monotonic() - t0) * 1000)
                 cur_budget = max(effective_timeout, current_deadline() - t0)
@@ -1179,7 +1212,11 @@ class LeckRunner:
                 run_kwargs["on_stderr_line"] = tracker.handle_stderr_line
             if deadline_fn is not None:
                 run_kwargs["deadline_fn"] = current_deadline
+            if not replay_started:
+                run_kwargs["on_started"] = on_started
             res = await self.sandbox.run(cmd, **run_kwargs)
+            if res.timed_out and not replay_started:
+                return preparation_timeout()
             max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
             max_peak_ram_mb = max(max_peak_ram_mb, res.peak_ram_mb)
             max_peak_swap_mb = max(max_peak_swap_mb, res.peak_swap_mb)
@@ -1567,6 +1604,7 @@ class LeckRunner:
         cancel_event: asyncio.Event | None = None,
         timeout_s: float | None = None,
         stage_fn: Callable[[str], None] | None = None,
+        deadline_fn: Callable[[], float] | None = None,
     ) -> LeckOutcome:
         """Check and freeze one Lean proposition via `leck goal` inside SandboxRunner."""
         t0 = time.monotonic()
@@ -1661,6 +1699,9 @@ class LeckRunner:
             f"[STMT] Running: leck goal statement.lean (imports={imports or ['Init']}, "
             f"community_oleans={has_community_oleans}, timeout={effective_timeout:.0f}s)"
         )
+        timeout_kwargs = {} if deadline_fn is None else {
+            "deadline_fn": lambda: min(t0 + effective_timeout, deadline_fn()),
+        }
         res = await self.sandbox.run(
             cmd,
             cwd=work_dir,
@@ -1670,6 +1711,7 @@ class LeckRunner:
             readonly_paths=ro_paths,
             readwrite_paths=[work_dir, store_dir],
             cancel_event=cancel_event,
+            **timeout_kwargs,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
 

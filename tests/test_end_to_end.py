@@ -701,6 +701,7 @@ async def test_preflight_checks_fail_fast_and_pass(tmp_path: Path) -> None:
         work_dir=str(tmp_path / "ww"),
         cache_dir=str(tmp_path / "wc"),
         base_dir=str(tmp_path / "wb"),
+        goal_env_dir=str(tmp_path / "goal-env"),
         min_free_disk_gb=0.01,
         sandbox="subprocess",
         mock_executor=True,

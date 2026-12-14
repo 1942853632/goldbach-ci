@@ -20,6 +20,7 @@ from ..shared.protocol import (
     ArchiveStatus,
     ArtifactDescriptor,
     ArtifactKind,
+    BundleProfile,
     JobKind,
     JobMetrics,
     JobPhase,
@@ -35,6 +36,9 @@ from ..shared.protocol import (
     Verdict,
     WebArchivedPayload,
     WebJobEventPayload,
+    WorkerJwtClaims,
+    WorkerLeaseRequest,
+    WorkerStatus,
 )
 from .db import MasterStore, utc_now
 from .git_repo import ProofRepoManager
@@ -61,6 +65,7 @@ class MasterRuntime:
         self.storage = storage
         self.repo = repo
         self._tier_events: dict[str, asyncio.Event] = {}
+        self._compatible_polls: dict[str, tuple[str, str, bool, float]] = {}
         self._stop = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._last_alert_ts: dict[str, float] = {}
@@ -69,6 +74,7 @@ class MasterRuntime:
         self._task_points_bulk_expires: float = 0.0
         self._task_points_bulk_lock = asyncio.Lock()
         self._merge_train_has_more: bool = False
+        self.store.freeze_legacy_verification_limits(self._legacy_verification_limits_json)
 
     def _web_origin(self) -> str:
         from urllib.parse import urlsplit
@@ -254,6 +260,32 @@ class MasterRuntime:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         self._bg_tasks.clear()
 
+    def record_worker_lease_capabilities(self, claims: WorkerJwtClaims, req: WorkerLeaseRequest) -> None:
+        if req.supports_pre_replay_timeout:
+            expires = min(time.time() + max(30, self.cfg.lease_timeout_s), claims.exp)
+            self._compatible_polls[claims.sub] = (claims.jti, claims.tier, req.supports_bundle_profiles, expires)
+        else:
+            self._compatible_polls.pop(claims.sub, None)
+
+    def has_compatible_worker(self, tier: str, *, bundle_profile: str = BundleProfile.STANDARD) -> bool:
+        now = time.time()
+        self._compatible_polls = {key: poll for key, poll in self._compatible_polls.items() if poll[3] > now}
+        if not self._compatible_polls:
+            return False
+        for worker in self.store.list_workers():
+            poll = self._compatible_polls.get(worker.worker_id)
+            if (
+                poll is not None
+                and poll[:2] == (worker.jti, tier)
+                and worker.tier == tier
+                and worker.status == WorkerStatus.ONLINE
+                and not worker.drain_requested
+                and now - worker.last_heartbeat_at.timestamp() < self.cfg.lease_timeout_s
+                and (bundle_profile == BundleProfile.STANDARD or poll[2])
+            ):
+                return True
+        return False
+
     async def wait_for_lease(
         self,
         *,
@@ -262,6 +294,8 @@ class MasterRuntime:
         base_snapshot_id: str | None,
         wait_seconds: int,
         supports_bundle_profiles: bool = False,
+        supports_pre_replay_timeout: bool = False,
+        worker_claims: WorkerJwtClaims | None = None,
     ) -> dict[str, Any] | None:
         """Long-poll for a queued job matching tier with instant asyncio.Event wakeup."""
         clamped_wait = max(0, min(wait_seconds, 30))
@@ -277,6 +311,8 @@ class MasterRuntime:
                 base_snapshot_id=base_snapshot_id,
                 lease_timeout_s=self.cfg.lease_timeout_s,
                 supports_bundle_profiles=supports_bundle_profiles,
+                supports_pre_replay_timeout=supports_pre_replay_timeout and tier in self.cfg.tiers,
+                worker_jti=worker_claims.jti if worker_claims and worker_claims.exp > time.time() else None,
                 max_concurrent_boosted_global=tb_policy.max_concurrent_boosted_global,
                 max_concurrent_boosted_per_submitter=tb_policy.max_concurrent_boosted_per_submitter,
                 max_concurrent_priority_global=pq_policy.max_concurrent_priority_global,
@@ -528,6 +564,70 @@ class MasterRuntime:
             limits.replay_timeout_s = min(max(replay_s, replay_cap), replay_s + verification_extension_seconds)
         return limits
 
+    def verification_limits(
+        self, tier: str, submitter: str, seconds: int, *, bundle_profile: str = BundleProfile.STANDARD,
+    ) -> ResourceLimits | None:
+        if tier not in self.cfg.tiers or not self.has_compatible_worker(tier, bundle_profile=bundle_profile):
+            return None
+        limits = self.effective_limits(tier, None, None, submitter=submitter)
+        replay = limits.replay_timeout_s + seconds
+        total = limits.effective_job_timeout_s()
+        policy = self.get_timeout_boost_config()
+        # Leave time for the frozen-goal preflight and other setup, not just replay.
+        preparation = max(300, limits.statement_timeout_s) + 60
+        if replay > policy.max_replay_timeout_s or total - replay < preparation:
+            return None
+        return limits.model_copy(update={
+            "replay_timeout_s": replay,
+            "job_timeout_s": total,
+            "pre_replay_timeout_s": total - replay,
+        })
+
+    def _legacy_verification_limits_json(self, row: dict[str, Any]) -> str | None:
+        if row["tier"] not in self.cfg.tiers:
+            return None
+        limits = self.effective_limits(row["tier"], None, None, submitter=row["submitter"])
+        replay = limits.replay_timeout_s + row["verification_extension_seconds"]
+        preparation = max(300, limits.statement_timeout_s) + 60
+        total = max(limits.effective_job_timeout_s(), replay + preparation)
+        return limits.model_copy(update={
+            "replay_timeout_s": replay,
+            "job_timeout_s": total,
+            "pre_replay_timeout_s": total - replay,
+        }).model_dump_json()
+
+    def job_limits(
+        self,
+        row: dict[str, Any],
+        max_cpus: float | None = None,
+        max_memory_mb: int | None = None,
+        *,
+        worker_tier: str | None = None,
+    ) -> ResourceLimits:
+        tier = worker_tier or row["tier"]
+        extra_compile = int(row.get("extra_compile_timeout_s") or 0)
+        extra_replay = int(row.get("extra_replay_timeout_s") or 0)
+        current = self.effective_limits(
+            tier, max_cpus, max_memory_mb,
+            submitter=str(row.get("submitter") or ""),
+            extra_compile_timeout_s=extra_compile,
+            extra_replay_timeout_s=extra_replay,
+            verification_extension_seconds=int(row["verification_extension_seconds"]),
+        )
+        if not row.get("verification_limits_json"):
+            return current
+        accepted = ResourceLimits.model_validate_json(row["verification_limits_json"])
+        # Explicit post-admission boosts can extend the plan, never reduce it.
+        return accepted.model_copy(update={
+            "cpus": current.cpus,
+            "memory_mb": current.memory_mb,
+            "fsize_mb": current.fsize_mb,
+            "compile_timeout_s": accepted.compile_timeout_s + extra_compile,
+            "replay_timeout_s": accepted.replay_timeout_s + extra_replay,
+            "pre_replay_timeout_s": accepted.pre_replay_timeout_s + extra_compile,
+            "job_timeout_s": accepted.job_timeout_s + extra_compile + extra_replay,
+        })
+
     def enqueue_job_event(
         self,
         job_row: dict[str, Any],
@@ -642,7 +742,9 @@ class MasterRuntime:
                     continue
                 if (art.cache_key, art.kind) in existing_cache:
                     continue
-                storage_key = self.cache_storage_key(art.kind, art.cache_key, art.module)
+                storage_key = self.cache_storage_key(
+                    art.kind, art.cache_key, art.module, compression=art.compression
+                )
             else:
                 if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
                     continue
@@ -666,6 +768,7 @@ class MasterRuntime:
                     size_bytes=art.size_bytes,
                     sha256=art.sha256,
                     md5_b64=art.md5_b64,
+                    compression=art.compression,
                     ttl_s=upload_ttl,
                 )
             )
@@ -677,12 +780,22 @@ class MasterRuntime:
         return "/".join(parts)
 
     @classmethod
-    def cache_storage_key(cls, kind: ArtifactKind, cache_key: str, module: str = "") -> str:
+    def cache_storage_key(
+        cls,
+        kind: ArtifactKind,
+        cache_key: str,
+        module: str = "",
+        *,
+        compression: str = "",
+    ) -> str:
         mod_dir = cls._module_rel_dir(module) if module else ""
+        is_zstd = compression.startswith("zstd")
         if kind == ArtifactKind.OLEAN:
-            return f"artifacts/{mod_dir}/{cache_key}.olean" if mod_dir else f"cache/olean/{cache_key}.olean"
+            ext = ".olean.zst" if is_zstd else ".olean"
+            return f"artifacts/{mod_dir}/{cache_key}{ext}" if mod_dir else f"cache/olean/{cache_key}{ext}"
         if kind == ArtifactKind.LECK_RECORD:
-            return f"artifacts/{mod_dir}/{cache_key}.leck.tar.gz" if mod_dir else f"cache/leck/records/{cache_key}.leck.tar.gz"
+            ext = ".leck.tar.zst" if is_zstd else ".leck.tar.gz"
+            return f"artifacts/{mod_dir}/{cache_key}{ext}" if mod_dir else f"cache/leck/records/{cache_key}{ext}"
         if kind == ArtifactKind.LECK_OBJECT:
             return f"artifacts/{mod_dir}/{cache_key}.leck.obj" if mod_dir else f"cache/leck/objects/{cache_key}"
         return f"snapshots/base/{cache_key}.tar.zst"

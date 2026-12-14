@@ -18,6 +18,12 @@ from ..shared.protocol import (
 )
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS paid_dispatch_rejections (
+    job_id      TEXT PRIMARY KEY NOT NULL,
+    status_code INTEGER NOT NULL,
+    body_json   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
     job_id                      TEXT PRIMARY KEY,
     task_id                     TEXT NOT NULL,
@@ -31,6 +37,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     extra_replay_timeout_s      INTEGER NOT NULL DEFAULT 0,
     timeout_boost_reason        TEXT NOT NULL DEFAULT '',
     verification_extension_seconds INTEGER NOT NULL DEFAULT 0 CHECK (verification_extension_seconds IN (0, 1800)),
+    verification_limits_json    TEXT,
     module                      TEXT NOT NULL,
     entry_file                  TEXT,
     frozen_statement            TEXT NOT NULL DEFAULT '',
@@ -189,6 +196,7 @@ CREATE TABLE IF NOT EXISTS cache_objects (
     storage_key       TEXT NOT NULL,
     size_bytes        INTEGER NOT NULL,
     sha256            TEXT NOT NULL,
+    compression       TEXT NOT NULL DEFAULT '',
     status            TEXT NOT NULL DEFAULT 'available',
     hit_count         INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL,
@@ -393,6 +401,7 @@ class MasterStoreBase:
                 "jobs", "verification_extension_seconds",
                 "INTEGER NOT NULL DEFAULT 0 CHECK (verification_extension_seconds IN (0, 1800))",
             ),
+            ("jobs", "verification_limits_json", "TEXT"),
             ("jobs", "parse_ms", "INTEGER"),
             ("jobs", "guard_ms", "INTEGER"),
             ("jobs", "log_attempt_base_bytes", "INTEGER NOT NULL DEFAULT 0"),
@@ -444,11 +453,24 @@ class MasterStoreBase:
             ("workers", "cache_large_files", "INTEGER NOT NULL DEFAULT 0"),
             ("workers", "cache_ephemeral_gb", "REAL NOT NULL DEFAULT 0.0"),
             ("workers", "work_used_gb", "REAL NOT NULL DEFAULT 0.0"),
+            ("cache_objects", "compression", "TEXT NOT NULL DEFAULT ''"),
         ]
+        added_cache_compression = False
         for table, col, ddl in migrations:
             cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                if table == "cache_objects" and col == "compression":
+                    added_cache_compression = True
+        if added_cache_compression:
+            self._conn.execute(
+                "UPDATE cache_objects SET compression = 'gzip:1' "
+                "WHERE kind = 'leck_record' AND compression = '' AND storage_key LIKE '%.tar.gz'"
+            )
+            self._conn.execute(
+                "UPDATE cache_objects SET compression = 'zstd' "
+                "WHERE compression = '' AND storage_key LIKE '%.zst'"
+            )
 
     def close(self) -> None:
         with self._lock:

@@ -110,6 +110,7 @@ class ResourceLimits(BaseModel):
     replay_timeout_s: int = Field(ge=10)
     statement_timeout_s: int = Field(default=120, ge=10)
     job_timeout_s: int = Field(default=0, ge=0)
+    pre_replay_timeout_s: int = Field(default=0, ge=0)
     fsize_mb: int = Field(default=1024, ge=16)
 
     def effective_job_timeout_s(self) -> int:
@@ -148,6 +149,7 @@ class ArtifactDescriptor(BaseModel):
     sha256: str
     md5_b64: str | None = None
     is_dep_rebuild: bool = False
+    compression: str = ""
 
 
 class PresignedGrant(BaseModel):
@@ -158,6 +160,7 @@ class PresignedGrant(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     size_bytes: int | None = None
     sha256: str | None = None
+    compression: str = ""
     expires_at: datetime
 
 
@@ -338,6 +341,8 @@ class JobSubmitMeta(BaseModel):
 
 class JobSubmitResponse(BaseModel):
     job_id: str
+    verification_extension_seconds: int
+    verification_priority: bool
     status: JobStatus
     phase: JobPhase = JobPhase.QUEUED
     tier: str
@@ -361,7 +366,7 @@ class JobSubmitResponse(BaseModel):
 
 
 class JobCancelRequest(BaseModel):
-    reason: str = "cancelled"
+    reason: str = Field(default="cancelled", max_length=4000)
 
 
 class JobCancelResponse(BaseModel):
@@ -489,6 +494,7 @@ class WorkerLeaseRequest(BaseModel):
     max_cpus: float | None = None
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
+    supports_pre_replay_timeout: bool = False
 
 
 class WorkerLeaseResponse(BaseModel):
@@ -582,6 +588,7 @@ class UploadedItem(BaseModel):
     module: str = ""
     size_bytes: int
     sha256: str
+    compression: str = ""
 
 
 class CacheUploadedRequest(BaseModel):

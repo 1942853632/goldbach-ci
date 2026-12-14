@@ -290,6 +290,10 @@ class WorkerConfig(BaseModel):
     min_free_disk_gb: float = 5.0
     cache_fetch_concurrency: int = 6
     oss_use_internal: bool = False  # Rewrite *.oss-<region>.aliyuncs.com -> *-internal.aliyuncs.com (same-region ECS)
+    # Optional Zstd compression level (1..19; 0 = disabled/legacy) for newly uploaded remote cache objects.
+    # Workers always support dual-mode downloads (.olean/.olean.zst and .leck.tar.gz/.leck.tar.zst) regardless.
+    olean_zstd_level: int = Field(default=0, ge=0, le=19)
+    leck_zstd_level: int = Field(default=0, ge=0, le=19)
 
     # Execution & sandbox
     sandbox: Literal["systemd", "subprocess"] = "systemd"
@@ -378,4 +382,8 @@ class WorkerConfig(BaseModel):
                 "no",
                 "off",
             )
+        if os.environ.get("CI_WORKER_OLEAN_ZSTD_LEVEL"):
+            cfg.olean_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_OLEAN_ZSTD_LEVEL"])))
+        if os.environ.get("CI_WORKER_LECK_ZSTD_LEVEL"):
+            cfg.leck_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_LECK_ZSTD_LEVEL"])))
         return cfg

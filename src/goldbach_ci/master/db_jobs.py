@@ -6,6 +6,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,42 @@ from .db_schema import (
 )
 
 
+class PaidDispatchRejected(Exception):
+    def __init__(self, status_code: int, body_json: str) -> None:
+        super().__init__(status_code, body_json)
+        self.status_code = status_code
+        self.body_json = body_json
+
+
 class JobsMixin:
     # ── jobs ──────────────────────────────────────────────────────────
+
+    def _paid_dispatch_rejection(self, job_id: str) -> PaidDispatchRejected | None:
+        row = self._conn.execute(
+            "SELECT status_code, body_json FROM paid_dispatch_rejections WHERE job_id = ?", (job_id,),
+        ).fetchone()
+        return PaidDispatchRejected(row["status_code"], row["body_json"]) if row else None
+
+    def get_paid_dispatch_rejection(self, job_id: str) -> PaidDispatchRejected | None:
+        with self._lock:
+            return self._paid_dispatch_rejection(job_id)
+
+    def record_paid_dispatch_rejection(
+        self, job_id: str, status_code: int, body_json: str,
+    ) -> dict[str, Any] | PaidDispatchRejected:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            job = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if job is not None:
+                return dict(job)
+            if rejection := self._paid_dispatch_rejection(job_id):
+                return rejection
+            self._conn.execute(
+                "INSERT INTO paid_dispatch_rejections (job_id, status_code, body_json) VALUES (?, ?, ?)",
+                (job_id, status_code, body_json),
+            )
+            self._conn.commit()
+            return PaidDispatchRejected(status_code, body_json)
 
     def create_job(
         self,
@@ -71,26 +106,30 @@ class JobsMixin:
         extra_replay_timeout_s: int = 0,
         timeout_boost_reason: str = "",
         verification_extension_seconds: int = 0,
+        verification_limits_json: str | None = None,
         parse_ms: int | None = None,
         guard_ms: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
         log_path = str((self.logs_dir / "jobs" / f"{job_id}.log").resolve())
-        eff_priority = 1 if verification_priority else max(0, min(10, int(priority)))
+        eff_priority = max(int(verification_priority), min(10, int(priority)))
         extra_c = max(0, int(extra_compile_timeout_s))
         extra_r = max(0, int(extra_replay_timeout_s))
         boost_reason = (timeout_boost_reason or "").strip()[:256]
         with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
             existing = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if existing is not None:
                 return dict(existing), False
+            if rejection := self._paid_dispatch_rejection(job_id):
+                raise rejection
             self._conn.execute(
                 """
                 INSERT INTO jobs (
                     job_id, task_id, kind, tier, priority, verification_priority, compile_profile, bundle_profile,
                     extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason, verification_extension_seconds,
-                    module, entry_file,
+                    verification_limits_json, module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
                     submission_dag_json, external_dag_json, external_sources_sha256_json,
                     submitter, submitter_github_id, submitted_at,
@@ -100,7 +139,7 @@ class JobsMixin:
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?,
+                    ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -122,6 +161,7 @@ class JobsMixin:
                     extra_r,
                     boost_reason,
                     verification_extension_seconds,
+                    verification_limits_json,
                     module,
                     entry_file,
                     frozen_statement,
@@ -369,6 +409,19 @@ class JobsMixin:
             ).fetchall()
             return {str(r["target_main_sha"]) for r in rows}
 
+    def freeze_legacy_verification_limits(self, build_limits: Callable[[dict[str, Any]], str | None]) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE verification_extension_seconds > 0 "
+                "AND verification_limits_json IS NULL AND status IN ('queued', 'running')"
+            ).fetchall()
+            self._conn.executemany(
+                "UPDATE jobs SET verification_limits_json = ? WHERE job_id = ?",
+                [(limits, row["job_id"]) for row in rows if (limits := build_limits(dict(row))) is not None],
+            )
+            self._conn.commit()
+
     def lease_next_job(
         self,
         *,
@@ -381,11 +434,13 @@ class JobsMixin:
         max_concurrent_priority_global: int = 0,
         max_concurrent_priority_per_submitter: int = 0,
         supports_bundle_profiles: bool = False,
+        supports_pre_replay_timeout: bool = False,
+        worker_jti: str | None = None,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
-        Priority: base snapshot > official goldbach-assembly > explicit priority > paid > normal.
-        Paid jobs share priority 1 for quota accounting and use insertion order to break timestamp ties.
+        Priority: base snapshot > official goldbach-assembly > descending numeric priority > normal.
+        Paid jobs have a priority floor of 1 and follow explicit jobs at the same priority.
         When boosted or priority concurrency limits are configured, temporarily throttled jobs
         are skipped without head-of-line blocking normal jobs behind them.
         """
@@ -398,7 +453,8 @@ class JobsMixin:
 
             # Check worker drain state & version capability first
             wrow = self._conn.execute(
-                "SELECT drain_requested, worker_version, leck_version FROM workers WHERE worker_id = ?",
+                "SELECT drain_requested, worker_version, leck_version, jti, tier, status, last_heartbeat_at "
+                "FROM workers WHERE worker_id = ?",
                 (worker_id,),
             ).fetchone()
             if wrow and wrow["drain_requested"]:
@@ -411,6 +467,14 @@ class JobsMixin:
             )
 
             match_profile = "" if supports_bundle_profiles else "AND bundle_profile = 'standard' "
+            if not (
+                supports_pre_replay_timeout and worker_jti is not None and wrow is not None
+                and wrow["jti"] == worker_jti and wrow["tier"] == tier and wrow["status"] == "online"
+                and now_ts - wrow["last_heartbeat_at"] < lease_timeout_s
+            ):
+                match_profile += "AND verification_extension_seconds = 0 "
+            else:
+                match_profile += "AND (verification_extension_seconds = 0 OR verification_limits_json IS NOT NULL) "
             priority_order = (
                 "priority DESC, verification_priority ASC, created_at ASC, "
                 "CASE WHEN verification_priority = 1 THEN rowid END ASC"
@@ -420,7 +484,7 @@ class JobsMixin:
                 # Only allow claiming build_base_snapshot until synced with target snapshot
                 candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'build_base_snapshot' "
-                    "ORDER BY created_at ASC LIMIT 1",
+                    f"{match_profile}ORDER BY created_at ASC LIMIT 1",
                     (tier,),
                 ).fetchall()
             else:
@@ -664,20 +728,33 @@ class JobsMixin:
 
     def cancel_job(self, job_id: str, reason: str) -> tuple[dict[str, Any] | None, bool]:
         now_iso = utc_iso()
+        clean_reason = (reason or "").strip() or "cancelled"
         with self._lock:
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
                 return None, False
             if JobStatus(row["status"]) in TERMINAL_JOB_STATUSES:
                 return dict(row), False
+            log_bytes = int(row["log_bytes"] or 0)
+            log_path_raw = row["log_path"]
+            if log_path_raw:
+                try:
+                    log_file = Path(log_path_raw)
+                    log_file.parent.mkdir(parents=True, exist_ok=True)
+                    line = f"[{now_iso}] [CANCEL] {clean_reason[:4096]}\n".encode()
+                    with log_file.open("ab") as fh:
+                        fh.write(line)
+                    log_bytes = log_file.stat().st_size
+                except OSError:
+                    pass
             self._conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'cancelled', phase = 'cancelled', phase_detail = ?, phase_updated_at = ?,
-                    diagnostic = ?, finished_at = ?, lease_expires_at = NULL
+                    diagnostic = ?, log_bytes = ?, finished_at = ?, lease_expires_at = NULL
                 WHERE job_id = ?
                 """,
-                (reason[:512], now_iso, reason[:4096], now_iso, job_id),
+                (clean_reason[:512], now_iso, clean_reason[:4096], log_bytes, now_iso, job_id),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()

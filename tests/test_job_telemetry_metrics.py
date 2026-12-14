@@ -9,7 +9,9 @@ import sqlite3
 import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -27,6 +29,7 @@ from goldbach_ci.shared.protocol import (
     Verdict,
     compute_effective_completion_ratio,
 )
+from goldbach_ci.worker import agent as agent_mod
 from goldbach_ci.worker import leck_runner as leck_runner_mod
 from goldbach_ci.worker.agent import WorkerAgent
 from goldbach_ci.worker.leck_runner import LECK_PROGRESS_PREFIX, LeckRunner
@@ -126,6 +129,90 @@ def _make_worker_agent(tmp_path: Path, client: httpx2.AsyncClient, jwt: str) -> 
         max_parallel_modules=4,
     )
     return WorkerAgent(wcfg, http_client=client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal_at, spawn_at", [(430.0, 445.0), (430.0, 460.0), (430.0, 461.0), (461.0, 461.0)])
+async def test_paid_replay_budget_at_sandbox_boundary(tmp_path: Path, monkeypatch, goal_at: float, spawn_at: float) -> None:
+    cfg, _store, _storage, _repo, app = build_test_master(tmp_path)
+    cfg.tiers["grh"].job_timeout_s = 2280  # replay 120 + 1800; preparation 360
+    jwt = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="grh-1", trust=TrustLevel.TRUSTED, tier="grh", days=7).jwt
+    module = "Conjectures.Cuts.PaidReplay"
+    entry = "lean/Conjectures/Cuts/PaidReplay.lean"
+    archive = make_targz({entry: f"theorem {module} : True := trivial\n".encode()})
+    meta = {
+        "job_id": "paid-replay", "task_id": "L-paid-replay", "kind": "verify_proof", "tier": "grh",
+        "module": module, "entry_file": entry, "frozen_statement": "True",
+        "statement_sha256": sha256_text("True"), "statement_imports": ["Mathlib"],
+        "submitter": "alice", "submitted_at": datetime.now(UTC).isoformat(),
+        "verification_extension_seconds": 1800,
+    }
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        worker_headers = {"Authorization": f"Bearer {jwt}"}
+        heartbeat = await client.post(
+            "/api/worker/v1/heartbeat", headers=worker_headers, json={"hostname": "grh-1"},
+        )
+        assert heartbeat.status_code == 200, heartbeat.text
+        registration = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0", headers=worker_headers, json={"supports_pre_replay_timeout": True},
+        )
+        assert registration.status_code == 204, registration.text
+        response = await client.post(
+            "/ci/v4/jobs", headers={"Authorization": f"Bearer {cfg.web_ingest_token}"},
+            data={"meta": json.dumps(meta)}, files={"bundle": ("bundle.tar.gz", archive, "application/gzip")},
+        )
+        assert response.status_code == 202, response.text
+        legacy = await client.post("/api/worker/v1/jobs/lease?wait=0", headers={"Authorization": f"Bearer {jwt}"}, json={})
+        assert legacy.status_code == 204, legacy.text
+
+        agent = _make_worker_agent(tmp_path, client, jwt)
+        execute = AsyncMock()
+        monkeypatch.setattr(agent, "_execute_leased_job", execute)
+        now = 100.0
+        monkeypatch.setattr(agent_mod, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+        monkeypatch.setattr(leck_runner_mod, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(agent, "_report_phase", AsyncMock())
+        monkeypatch.setattr(agent, "_download_bytes", AsyncMock(return_value=archive))
+        monkeypatch.setattr(agent, "_prepare_official_deps", AsyncMock(return_value=None))
+        replay_budgets = []
+
+        async def compile_handler(cmd, kwargs):
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"olean")
+            return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.1, peak_mem_mb=0)
+
+        async def leck_handler(cmd, kwargs):
+            nonlocal now
+            if cmd[1] == "goal":
+                assert kwargs["deadline_fn"]() <= 460
+                now = goal_at
+                return ExecResult(returncode=0, stdout=json.dumps({"outcome": "verified", "goal_id": "abc"}), stderr="", wall_s=1, peak_mem_mb=0)
+            assert cmd[1] == "match"
+            if goal_at > 460 and kwargs["deadline_fn"]() < now:
+                return ExecResult(returncode=-1, stdout="", stderr="", wall_s=0, peak_mem_mb=0, timed_out=True)
+            assert kwargs["deadline_fn"]() == 460
+            now = spawn_at
+            if now > kwargs["deadline_fn"]():
+                return ExecResult(returncode=-9, stdout="", stderr="", wall_s=0, peak_mem_mb=0, timed_out=True)
+            kwargs["on_started"](now)
+            replay_budgets.append(kwargs["timeout_s"])
+            assert kwargs["deadline_fn"]() == min(spawn_at + 1920, 2380)
+            now = kwargs["deadline_fn"]()
+            return ExecResult(returncode=-9, stdout="", stderr="", wall_s=1920, peak_mem_mb=0, timed_out=True)
+
+        agent.compiler.sandbox = _ScriptedCompileSandbox(compile_handler)
+        agent.leck.sandbox = _ScriptedCompileSandbox(leck_handler)
+        job_dir = tmp_path / "job"
+        job_dir.mkdir()
+        try:
+            assert await agent.run_one_job(wait_s=0)
+            assert execute.await_count == 1
+            (lease,) = execute.await_args.args
+            assert lease.job_id == meta["job_id"]
+            result, _ = await agent._run_proof_job(lease, job_dir, lambda _: None, asyncio.Event())
+        finally:
+            await agent.close()
+        assert replay_budgets == ([] if spawn_at > 460 else [1920])
+        assert result.error_code == ("pre_replay_timeout" if spawn_at > 460 else "replay_timeout")
 
 
 @pytest.mark.asyncio
@@ -345,6 +432,13 @@ def test_leck_runner_tracks_cross_rung_submission_progress_on_replay_timeout(
 ) -> None:
     """Across OOM backoff rungs, LeckRunner accumulates verified submission modules while ignoring external deps."""
     monkeypatch.setattr(leck_runner_mod, "supports_leck_progress_jsonl", lambda _bin: True)
+    now = 100.0
+    replay_deadline = 120.0
+    monkeypatch.setattr(leck_runner_mod, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def start_replay(started_at: float) -> None:
+        nonlocal replay_deadline
+        replay_deadline = started_at + 300
 
     mods = [
         "Conjectures.Cuts.ReplayProg.M1",
@@ -372,9 +466,14 @@ def test_leck_runner_tracks_cross_rung_submission_progress_on_replay_timeout(
             return LiveSandboxUsage()
 
         async def run(self, cmd: list[str], **kwargs: Any) -> ExecResult:
+            nonlocal now
             cb = kwargs.get("on_stderr_line")
             j_flag = int([a for a in cmd if a.startswith("-j")][0][2:])
             if j_flag > 1:
+                now = 110.0
+                kwargs["on_started"](now)
+                assert kwargs["deadline_fn"]() == 410
+                now = 140.0
                 # Rung 1: external dep reused (must NOT count), M1 replayed, then OOM
                 assert cb is not None
                 cb(LECK_PROGRESS_PREFIX + json.dumps({"event": "module_done", "module": "Conjectures.ExtDep", "state": "reused"}))
@@ -390,6 +489,10 @@ def test_leck_runner_tracks_cross_rung_submission_progress_on_replay_timeout(
                     oom_killed=True,
                 )
             # Rung 2 (1j1t): M1 reused, M2 replayed, entry times out
+            assert "on_started" not in kwargs
+            assert kwargs["timeout_s"] == 270
+            assert kwargs["deadline_fn"]() == 410
+            now = 410.0
             assert cb is not None
             cb(LECK_PROGRESS_PREFIX + json.dumps({"event": "module_done", "module": mods[0], "state": "reused"}))
             cb(LECK_PROGRESS_PREFIX + json.dumps({"event": "module_done", "module": mods[1], "state": "replayed", "duration_ms": 200}))
@@ -428,6 +531,9 @@ def test_leck_runner_tracks_cross_rung_submission_progress_on_replay_timeout(
             compiled_modules=["Conjectures.ExtDep", *mods],
             submission_module_count=len(mods),
             submission_modules=set(mods),
+            deadline_fn=lambda: replay_deadline,
+            preparation_deadline_fn=lambda: 120.0,
+            start_replay=start_replay,
         )
     )
     assert out.verdict == Verdict.REJECTED

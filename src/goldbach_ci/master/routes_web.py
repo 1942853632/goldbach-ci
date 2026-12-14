@@ -6,8 +6,10 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import TypeAdapter, ValidationError
+from starlette.requests import Request
 
 from ..shared.hashing import sha256_bytes, sha256_text
 from ..shared.policy import (
@@ -33,6 +35,7 @@ from ..shared.protocol import (
     normalize_compile_profile,
 )
 from .db import parse_dt, utc_now
+from .db_jobs import PaidDispatchRejected
 from .routes_deps import MasterContext, _err
 from .scheduler import PROM_JOBS_SUBMITTED
 
@@ -60,74 +63,120 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         if cfg.standard_fast_lane.enabled and cfg.standard_fast_lane.tier in cfg.tiers:
             tiers.add(cfg.standard_fast_lane.tier)
         seconds = 1800 if "grh" in cfg.tiers and all(
-            has_verification_headroom(tier, submitter, 1800) for tier in tiers
+            runtime.verification_limits(tier, submitter, 1800) is not None for tier in tiers
         ) else 0
         return JSONResponse(
-            {"verification_extension_seconds": seconds, "verification_priority": True},
+            {"verification_extension_seconds": seconds, "verification_priority": True, "paid_verification_protocol": 1},
             headers={"Cache-Control": "no-store"},
         )
 
-    def has_verification_headroom(tier: str, submitter: str, seconds: int) -> bool:
-        baseline = runtime.effective_limits(tier, None, None, submitter=submitter)
-        extended = runtime.effective_limits(tier, None, None, submitter=submitter,
-                                            verification_extension_seconds=seconds)
-        return min(extended.replay_timeout_s, extended.effective_job_timeout_s()) - baseline.replay_timeout_s == seconds
-
     def existing_entitlement_conflict(parsed: JobSubmitMeta, row: dict) -> JSONResponse | None:
-        if parsed.verification_priority != bool(row["verification_priority"]):
-            return _err(409, "verification_priority_conflict", "job_id already has a different verification priority")
-        if parsed.verification_extension_seconds != row["verification_extension_seconds"]:
-            return _err(409, "verification_extension_conflict", "job_id already has a different verification extension")
-        return None
+        priority = bool(row["verification_priority"])
+        extension = int(row["verification_extension_seconds"])
+        if parsed.verification_priority != priority:
+            code, item = "verification_priority_conflict", "priority"
+        elif parsed.verification_extension_seconds != extension:
+            code, item = "verification_extension_conflict", "extension"
+        else:
+            return None
+        return JSONResponse(status_code=409, content={
+            "code": code,
+            "message": f"job_id already has a different verification {item}",
+            "details": None,
+            "job_id": row["job_id"],
+            "verification_extension_seconds": extension,
+            "verification_priority": priority,
+        })
 
+    def replay_existing_job(parsed: JobSubmitMeta, row: dict) -> JSONResponse:
+        if conflict := existing_entitlement_conflict(parsed, row):
+            return conflict
+        limits = runtime.job_limits(row)
+        resp = JobSubmitResponse(
+            job_id=row["job_id"],
+            verification_extension_seconds=int(row["verification_extension_seconds"]),
+            verification_priority=bool(row["verification_priority"]),
+            status=JobStatus(row["status"]),
+            phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
+            tier=row["tier"],
+            priority=int(row.get("priority") or 0),
+            bundle_sha256=row["bundle_sha256"],
+            file_count=int(row["file_count"]),
+            external_imports=sorted(json.loads(row["external_dag_json"] or "{}").keys()),
+            extra_compile_timeout_s=int(row.get("extra_compile_timeout_s") or 0),
+            extra_replay_timeout_s=int(row.get("extra_replay_timeout_s") or 0),
+            effective_compile_timeout_s=limits.compile_timeout_s,
+            effective_replay_timeout_s=limits.replay_timeout_s,
+            effective_job_timeout_s=limits.effective_job_timeout_s(),
+            parse_ms=row["parse_ms"],
+            guard_ms=row["guard_ms"],
+            queued_at=parse_dt(row["created_at"]) or utc_now(),
+        )
+        return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    def replay_rejection(rejection: PaidDispatchRejected) -> Response:
+        return Response(rejection.body_json, status_code=rejection.status_code, media_type="application/json")
+
+    def record_rejection(job_id: str, response: Response) -> dict | PaidDispatchRejected:
+        body = json.loads(response.body)
+        body.update(job_id=job_id, paid_dispatch_rejected=True)
+        return master_store.record_paid_dispatch_rejection(job_id, response.status_code, json.dumps(body))
+
+    job_id_adapter = TypeAdapter(JobSubmitMeta.model_fields["job_id"].rebuild_annotation())
+
+    @router.post("/ci/v4/paid-jobs", dependencies=[Depends(require_web)])
     @router.post("/ci/v4/jobs", dependencies=[Depends(require_web)])
     async def submit_job(
+        request: Request,
         meta: str = Form(...),
         bundle: UploadFile | None = File(default=None),
     ) -> Response:
+        paid = request.scope["route"].path == "/ci/v4/paid-jobs"
         t0 = time.monotonic()
         try:
             parsed = JobSubmitMeta.model_validate_json(meta)
-        except Exception as exc:
-            return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
+        except ValidationError as exc:
+            response = _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
+            if not paid or any(
+                error["type"] == "json_invalid" or error["loc"] == ("job_id",) for error in exc.errors()
+            ):
+                return response
+            try:
+                raw_meta = json.loads(meta)
+                if not isinstance(raw_meta, dict):
+                    return response
+                job_id = job_id_adapter.validate_python(raw_meta.get("job_id"), strict=True)
+            except (ValueError, RecursionError):
+                return response
+            if rejection := master_store.get_paid_dispatch_rejection(job_id):
+                return replay_rejection(rejection)
+            outcome = record_rejection(job_id, response)
+            return replay_rejection(outcome) if isinstance(outcome, PaidDispatchRejected) else response
         parse_ms = int((time.monotonic() - t0) * 1000)
 
+        if rejection := master_store.get_paid_dispatch_rejection(parsed.job_id):
+            return replay_rejection(rejection)
+        try:
+            response = await submit_job_inner(parsed, bundle, t0, parse_ms)
+        except PaidDispatchRejected as rejection:
+            return replay_rejection(rejection)
+
+        if not paid or response.status_code not in (400, 409, 413, 422):
+            return response
+        if response.status_code == 409 and json.loads(response.body)["code"] != "verification_extension_exceeds_limit":
+            return response
+        outcome = record_rejection(parsed.job_id, response)
+        if isinstance(outcome, PaidDispatchRejected):
+            return replay_rejection(outcome)
+        return replay_existing_job(parsed, outcome)
+
+    async def submit_job_inner(
+        parsed: JobSubmitMeta, bundle: UploadFile | None, t0: float, parse_ms: int,
+    ) -> Response:
         extension = parsed.verification_extension_seconds
         # A retry returns the stored job before applying current admission rules.
-        existing = master_store.get_job_row(parsed.job_id)
-        if existing is not None:
-            if conflict := existing_entitlement_conflict(parsed, existing):
-                return conflict
-            ex_ec = int(existing.get("extra_compile_timeout_s") or 0)
-            ex_er = int(existing.get("extra_replay_timeout_s") or 0)
-            ex_lim = runtime.effective_limits(
-                existing["tier"],
-                None,
-                None,
-                submitter=str(existing.get("submitter") or ""),
-                extra_compile_timeout_s=ex_ec,
-                extra_replay_timeout_s=ex_er,
-                verification_extension_seconds=extension,
-            )
-            resp = JobSubmitResponse(
-                job_id=existing["job_id"],
-                status=JobStatus(existing["status"]),
-                phase=JobPhase(existing.get("phase") or JobPhase.QUEUED.value),
-                tier=existing["tier"],
-                priority=int(existing.get("priority") or 0),
-                bundle_sha256=existing["bundle_sha256"],
-                file_count=int(existing["file_count"]),
-                external_imports=sorted(json.loads(existing["external_dag_json"] or "{}").keys()),
-                extra_compile_timeout_s=ex_ec,
-                extra_replay_timeout_s=ex_er,
-                effective_compile_timeout_s=ex_lim.compile_timeout_s,
-                effective_replay_timeout_s=ex_lim.replay_timeout_s,
-                effective_job_timeout_s=ex_lim.effective_job_timeout_s(),
-                parse_ms=existing["parse_ms"],
-                guard_ms=existing["guard_ms"],
-                queued_at=parse_dt(existing["created_at"]) or utc_now(),
-            )
-            return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+        if existing := master_store.get_job_row(parsed.job_id):
+            return replay_existing_job(parsed, existing)
 
         if parsed.tier not in cfg.tiers:
             if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
@@ -225,7 +274,6 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 )
             bundle_sha = actual_sha
             bundle_key = f"bundles/{parsed.job_id}/{actual_sha}.tar.gz"
-            await master_storage.put_bytes(bundle_key, raw_archive)
             file_count = len(guard.files or {})
             total_source_bytes = sum(len(raw) for raw in (guard.files or {}).values())
             submission_dag = guard.submission_dag or {}
@@ -272,6 +320,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         #    - Otherwise, when route_all_to_grh or uses_grh is True, route to grh_tier.
         fl = cfg.standard_fast_lane
         fl_available = fl.enabled and fl.tier in cfg.tiers and master_store.has_online_worker(fl.tier)
+        if fl_available and extension:
+            fl_available = runtime.has_compatible_worker(fl.tier, bundle_profile=parsed.bundle_profile)
         effective_tier = parsed.tier
         if parsed.kind == "check_statement":
             if uses_grh and not (fl_available and fl.allow_grh) and cfg.grh_tier in cfg.tiers:
@@ -325,9 +375,14 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             b_code, b_msg, b_details = boost_err
             return _err(422, b_code, b_msg, b_details or None)
 
-        if extension and not has_verification_headroom(effective_tier, parsed.submitter, extension):
-            return _err(422, "verification_extension_exceeds_limit", "replay or overall job ceiling leaves less than 1800s of headroom")
+        accepted_limits = runtime.verification_limits(
+            effective_tier, parsed.submitter, extension, bundle_profile=parsed.bundle_profile,
+        ) if extension else None
+        if extension and accepted_limits is None:
+            return _err(409, "verification_extension_exceeds_limit", "CI limits cannot reserve 1800s of additional replay and a preparation budget")
 
+        if bundle_key is not None:
+            await master_storage.put_bytes(bundle_key, raw_archive)
         if target_main_sha:
             await asyncio.to_thread(master_repo.pin_commit, target_main_sha)
 
@@ -364,6 +419,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
             timeout_boost_reason=parsed.timeout_boost_reason,
             verification_extension_seconds=extension,
+            verification_limits_json=accepted_limits.model_dump_json() if accepted_limits else None,
             target_main_sha=target_main_sha,
             parse_ms=parse_ms,
             guard_ms=guard_ms,
@@ -387,17 +443,11 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
 
         eff_ec = int(row.get("extra_compile_timeout_s") or 0)
         eff_er = int(row.get("extra_replay_timeout_s") or 0)
-        eff_lim = runtime.effective_limits(
-            row["tier"],
-            None,
-            None,
-            submitter=str(row.get("submitter") or ""),
-            extra_compile_timeout_s=eff_ec,
-            extra_replay_timeout_s=eff_er,
-            verification_extension_seconds=extension,
-        )
+        eff_lim = runtime.job_limits(row)
         resp = JobSubmitResponse(
             job_id=row["job_id"],
+            verification_extension_seconds=int(row["verification_extension_seconds"]),
+            verification_priority=bool(row["verification_priority"]),
             status=JobStatus(row["status"]),
             phase=JobPhase(row.get("phase") or JobPhase.QUEUED.value),
             tier=row["tier"],
@@ -426,15 +476,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         detail = master_store.get_job_detail(job_id)
         if detail is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
-        limits = runtime.effective_limits(
-            detail.tier,
-            None,
-            None,
-            submitter=detail.submitter,
-            extra_compile_timeout_s=detail.extra_compile_timeout_s,
-            extra_replay_timeout_s=detail.extra_replay_timeout_s,
-            verification_extension_seconds=detail.verification_extension_seconds,
-        )
+        limits = runtime.job_limits(master_store.get_job_row(job_id))
         return detail.model_copy(
             update={
                 "effective_compile_timeout_s": limits.compile_timeout_s,
@@ -471,8 +513,12 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         )
 
     @router.post("/ci/v4/jobs/{job_id}/cancel", dependencies=[Depends(require_web)], response_model=JobCancelResponse)
-    async def web_cancel_job(job_id: str, req: JobCancelRequest) -> JobCancelResponse:
-        row, cancelled = master_store.cancel_job(job_id, req.reason)
+    async def web_cancel_job(
+        job_id: str,
+        req: JobCancelRequest | None = Body(default=None),
+    ) -> JobCancelResponse:
+        reason = (req.reason if req is not None else "").strip() or "cancelled"
+        row, cancelled = master_store.cancel_job(job_id, reason)
         if row is None:
             raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": f"unknown job {job_id}"})
         if cancelled:
