@@ -556,12 +556,15 @@ async def run(args: argparse.Namespace) -> None:
                     fail_mods += len(comp_targets)
                     continue
 
-                # Map verified module keys from report
+                # Map verified module keys from report (`leck verify` uses `name`, `leck match` uses `module`)
                 key_by_mod: dict[str, str] = {}
                 for entry in report["modules"]:
-                    if isinstance(entry, dict) and entry.get("module") and entry.get("key"):
+                    if not isinstance(entry, dict):
+                        continue
+                    mod_key_name = entry.get("name") or entry.get("module")
+                    if mod_key_name and entry.get("key"):
                         if entry.get("state") in ("replayed", "reused") or entry.get("outcome") == "verified":
-                            key_by_mod[str(entry["module"])] = str(entry["key"])
+                            key_by_mod[str(mod_key_name)] = str(entry["key"])
 
                 # Upload fresh .r.leck.tar.zst for every target in this component
                 comp_ok = 0
