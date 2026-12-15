@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic zram0 compaction every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=goldbach-zram-compact.service
+
+[Install]
+WantedBy=timers.target

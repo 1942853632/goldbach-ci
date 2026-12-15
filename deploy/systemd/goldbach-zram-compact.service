@@ -1,0 +1,7 @@
+[Unit]
+Description=Compact zram0 zsmalloc allocator to reclaim fragmented physical RAM
+ConditionPathExists=/sys/block/zram0/compact
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo 1 > /sys/block/zram0/compact'

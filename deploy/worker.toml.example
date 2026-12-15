@@ -18,25 +18,42 @@ min_free_disk_gb = 10.0
 sandbox = "systemd"
 sandbox_user = "goldbach-sandbox"
 # 可控内存超售护栏（4.0.4+）：将瞬态 gbci-job-* 沙箱统一纳入父级 slice，并允许单沙箱按档位共享 zram 气囊
-# 宿主机需配套部署 deploy/systemd/goldbach-ci-workers.slice 与 512G zstd zram（mem_limit=128G，见 docs/deployment.md §6.4）
-# 默认 standard 32G+32G；GRH Worker 可在各自 .env 中通过 CI_WORKER_SANDBOX_SWAP_MB=65536 设为 64G+64G
+# 宿主机需配套部署 deploy/systemd/goldbach-ci-workers.slice、goldbach-zram-compact.timer 与 zstd zram（满足 MemoryMax + zram mem_limit <= 90% 物理内存）
+# 默认 standard/grh 单槽共享 32 GiB ZRAM 气囊；若单机内存充裕可在各自 .env 中调整 CI_WORKER_SANDBOX_SWAP_MB
 sandbox_slice = "goldbach-ci-workers.slice"
 sandbox_swap_mb = 32768
-# 若复用主 CI 现成工具链，可填按版本隔离的绝对路径（需 leck >= 0.4.0），例如：
-# lean_bin = "/opt/goldbach-ci/toolchains/lean-4.36.0/bin/lean"
-# leck_bin = "/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/leck"
-# leck_worker_bin = "/opt/goldbach-ci/checker-releases/leck-v0.4.0/bin/leck-worker"
+# 若复用主 CI 现成工具链，可填按版本隔离的绝对路径（需 leck >= 0.5.3），例如：
+# lean_bin = "/opt/goldbach-toolchains/lean-4.36.0/bin/lean"
+# leck_bin = "/opt/goldbach-toolchains/leck-v0.5.3/bin/leck"
+# leck_worker_bin = "/opt/goldbach-toolchains/leck-v0.5.3/bin/leck-worker"
 lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"
 expected_lean_version = "4.36.0"
 
 # 可选本机硬上限（最终与 Master 档位配额取 min）
-# max_cpus = 4
-# max_memory_mb = 16384
-# DAG 自适应并发：默认纯单线程进程级并行从 8j 1t 起步，遇 OOM 按 8j1t -> 4j1t -> 2j1t -> 1j1t 降档并保留已编模块进度，1j1t 仍 OOM 才判 reject
+# max_cpus = 8
+# max_memory_mb = 65536
+# DAG 自适应 AIMD 并发：纯单线程进程级并行 8j1t -> 4j1t -> 2j1t -> 1j1t（standard 档按 cpus=4 自动钳位为 4j1t -> 2j1t -> 1j1t）
 max_parallel_modules = 8
 oom_backoff_ladder = [[8, 1], [4, 1], [2, 1], [1, 1]]
+leck_oom_backoff_ladder = [[4, 1], [2, 1], [1, 1]]
+
+# 主动 ZRAM 抖动护栏（cgroup v2 per-worker swap + PSI some avg60，放行静态冷页与短时 spike，拦截持续死抖）：
+# - 多路并发持续抖动 >= 120s（2 分钟）：保留已编 .olean 主动降一档并发（[ZRAM-THRASH-BACKOFF]）
+# - 已在 1j/1t 持续抖动 >= 300s（5 分钟）且 0 新模块产出：带详细内存提示中止任务
+thrash_watch_enabled = true
+thrash_poll_interval_s = 5.0
+thrash_swap_mb = 16384
+thrash_psi_some_avg60 = 15.0
+thrash_backoff_sustain_s = 120.0
+thrash_abort_sustain_s = 300.0
+
+# 远端缓存 Zstd 压缩（olean/leck level=4）与并发拉取
+cache_fetch_concurrency = 12
+olean_zstd_level = 4
+leck_zstd_level = 4
+
 heartbeat_interval_s = 10.0
 lease_wait_s = 20
 log_flush_interval_s = 3.0

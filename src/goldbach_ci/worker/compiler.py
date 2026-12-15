@@ -13,7 +13,14 @@ from pathlib import Path
 from ..shared.hashing import OleanPartDigest, hash_olean_parts
 from ..shared.policy import relpath_from_module
 from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compile_profile
-from .sandbox import SIG_XFSZ, ExecResult, SandboxRunner, format_exec_failure, format_mem_peak
+from .sandbox import (
+    SIG_XFSZ,
+    ExecResult,
+    PoolMemoryPressure,
+    SandboxRunner,
+    format_exec_failure,
+    format_mem_peak,
+)
 
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
 # Defaults to pure 1t job-level parallelism (8j1t -> 4j1t -> 2j1t -> 1j1t) so each GRH 8C slot
@@ -174,6 +181,13 @@ class DagCompiler:
         lean_bin: str,
         max_parallel: int = 8,
         oom_ladder: Sequence[tuple[int, int]] | None = None,
+        thrash_watch_enabled: bool = True,
+        thrash_poll_interval_s: float = 5.0,
+        thrash_swap_mb: int = 16384,
+        thrash_psi_some_avg60: float = 15.0,
+        thrash_backoff_sustain_s: float = 120.0,
+        thrash_abort_sustain_s: float = 300.0,
+        thrash_sampler: Callable[[], PoolMemoryPressure | None] | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
@@ -181,6 +195,13 @@ class DagCompiler:
         self.oom_ladder: tuple[tuple[int, int], ...] = (
             tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_OOM_LADDER
         )
+        self.thrash_watch_enabled = bool(thrash_watch_enabled)
+        self.thrash_poll_interval_s = max(0.005, float(thrash_poll_interval_s))
+        self.thrash_swap_mb = max(1, int(thrash_swap_mb))
+        self.thrash_psi_some_avg60 = max(0.1, float(thrash_psi_some_avg60))
+        self.thrash_backoff_sustain_s = max(0.01, float(thrash_backoff_sustain_s))
+        self.thrash_abort_sustain_s = max(0.01, float(thrash_abort_sustain_s))
+        self._thrash_sampler = thrash_sampler
 
     async def compile_dag(
         self,
@@ -286,9 +307,86 @@ class DagCompiler:
 
             in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float, float, float, int]], str] = {}
             oom_trigger: tuple[str, float, float, float, str, int] | None = None
+            thrash_trigger: tuple[str, list[str], PoolMemoryPressure, float, int] | None = None
             requeue_mods: list[str] = []
             step_up_pending = False
             recent_peaks_mb: deque[float] = deque(maxlen=max(1, eff_j))
+
+            def _find_next_lower_rung(current_slots: int) -> int | None:
+                for cand in range(rung_idx + 1, len(ladder)):
+                    cj = max(1, min(ladder[cand][0], current_slots))
+                    ct = max(1, ladder[cand][1])
+                    if (cj, ct) != (current_slots, eff_t):
+                        return cand
+                return None
+
+            sandbox_swap_mb = int(getattr(self.sandbox, "sandbox_swap_mb", 0) or 0)
+            active_sampler = (
+                self._thrash_sampler
+                if self._thrash_sampler is not None
+                else getattr(self.sandbox, "sample_pool_pressure", None)
+            )
+            if self.thrash_watch_enabled and callable(active_sampler):
+                if self._thrash_sampler is not None:
+                    eff_swap_thresh_mb = (
+                        min(self.thrash_swap_mb, max(1024, sandbox_swap_mb // 2))
+                        if sandbox_swap_mb > 0
+                        else self.thrash_swap_mb
+                    )
+                elif sandbox_swap_mb > 0:
+                    eff_swap_thresh_mb = min(self.thrash_swap_mb, max(1024, sandbox_swap_mb // 2))
+                else:
+                    eff_swap_thresh_mb = 0
+            else:
+                eff_swap_thresh_mb = 0
+
+            thrash_task: asyncio.Task[None] | None = None
+            if eff_swap_thresh_mb > 0 and callable(active_sampler):
+
+                async def _thrash_watchdog() -> None:
+                    nonlocal thrash_trigger
+                    thrash_since: float | None = None
+                    last_done = done_count
+                    while not step_cancel.is_set() and error_code is None and oom_trigger is None:
+                        await asyncio.sleep(self.thrash_poll_interval_s)
+                        if step_cancel.is_set() or error_code is not None or oom_trigger is not None:
+                            return
+                        if not in_flight:
+                            thrash_since = None
+                            continue
+                        if done_count > last_done:
+                            last_done = done_count
+                            thrash_since = None
+                        try:
+                            sample = active_sampler()
+                        except Exception:
+                            sample = None
+                        if sample is None:
+                            thrash_since = None
+                            continue
+                        is_thrashing = (
+                            sample.swap_mb >= eff_swap_thresh_mb
+                            and sample.psi_some_avg60 >= self.thrash_psi_some_avg60
+                        )
+                        if not is_thrashing:
+                            thrash_since = None
+                            continue
+                        now_mono = time.monotonic()
+                        if thrash_since is None:
+                            thrash_since = now_mono
+                            continue
+                        sustained_s = now_mono - thrash_since
+                        active_slots = max(1, len(in_flight))
+                        can_step_down = _find_next_lower_rung(active_slots) is not None
+                        target_s = self.thrash_backoff_sustain_s if can_step_down else self.thrash_abort_sustain_s
+                        if sustained_s >= target_s:
+                            stuck_mods = sorted(in_flight.values())
+                            action = "backoff" if can_step_down else "abort"
+                            thrash_trigger = (action, stuck_mods, sample, sustained_s, active_slots)
+                            step_cancel.set()
+                            return
+
+                thrash_task = asyncio.create_task(_thrash_watchdog())
 
             def _can_step_up() -> bool:
                 if rung_idx <= 0:
@@ -445,6 +543,7 @@ class DagCompiler:
                     ((ready and not step_up_pending) or in_flight)
                     and error_code is None
                     and oom_trigger is None
+                    and thrash_trigger is None
                 ):
                     if cancel_event is not None and cancel_event.is_set():
                         error_code, diagnostic = "cancelled", "cancelled by master"
@@ -456,6 +555,7 @@ class DagCompiler:
                         and len(in_flight) < eff_j
                         and error_code is None
                         and oom_trigger is None
+                        and thrash_trigger is None
                     ):
                         mod = ready.pop(0)
                         task = asyncio.create_task(build_one(mod))
@@ -537,6 +637,12 @@ class DagCompiler:
                         elif err_code is not None and error_code is None:
                             error_code, diagnostic = err_code, err_diag
             finally:
+                if thrash_task is not None:
+                    thrash_task.cancel()
+                    try:
+                        await thrash_task
+                    except asyncio.CancelledError:
+                        pass
                 if fwd_task is not None:
                     fwd_task.cancel()
                     try:
@@ -594,6 +700,55 @@ class DagCompiler:
                     f"preserved {done_count}/{total} compiled modules, resuming with {next_eff_j}j {next_eff_t}t "
                     f"({pool_desc})"
                 )
+            elif thrash_trigger is not None:
+                ready = sorted(set(ready) | {m for m in requeue_mods if m not in compiled})
+                t_action, t_mods, t_sample, t_sustained_s, t_active_slots = thrash_trigger
+                t_total_mb = t_sample.ram_mb + t_sample.swap_mb
+                if t_total_mb > peak_mem_mb:
+                    peak_mem_mb = t_total_mb
+                if t_sample.ram_mb > peak_ram_mb:
+                    peak_ram_mb = t_sample.ram_mb
+                if t_sample.swap_mb > peak_swap_mb:
+                    peak_swap_mb = t_sample.swap_mb
+                mods_preview = ", ".join(t_mods[:4]) + (f" (+{len(t_mods) - 4} more)" if len(t_mods) > 4 else "")
+                pressure_desc = (
+                    f"{format_mem_peak(t_total_mb, t_sample.ram_mb, t_sample.swap_mb)}, "
+                    f"PSI some avg60={t_sample.psi_some_avg60:.1f}% >= {self.thrash_psi_some_avg60:.1f}%, "
+                    f"sustained {t_sustained_s:.0f}s with 0 module completions"
+                )
+                oom_counts_by_j[t_active_slots] = oom_counts_by_j.get(t_active_slots, 0) + 1
+                clean_since_oom = 0
+                new_remaining = total - done_count
+                if new_remaining <= 0:
+                    break
+
+                next_idx = _find_next_lower_rung(t_active_slots) if t_action == "backoff" else None
+                if next_idx is not None:
+                    rung_idx = next_idx
+                    backoff_steps += 1
+                    next_eff_j = max(1, min(ladder[rung_idx][0], new_remaining))
+                    next_eff_t = max(1, ladder[rung_idx][1])
+                    log_fn(
+                        f"[ZRAM-THRASH-BACKOFF] {mods_preview or 'in-flight modules'} thrashing ZRAM at "
+                        f"{t_active_slots}j {eff_t}t ({pressure_desc}); "
+                        f"preserved {done_count}/{total} compiled modules, resuming with {next_eff_j}j {next_eff_t}t "
+                        f"({pool_desc})"
+                    )
+                else:
+                    code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
+                    final_profile = (t_active_slots, eff_t)
+                    log_fn(
+                        f"[FAIL] ZRAM-THRASH {mods_preview or 'module'} ({t_active_slots}j/{eff_t}t, "
+                        f"cannot step down further)  {pressure_desc}"
+                    )
+                    error_code = code
+                    diagnostic = (
+                        f"ZRAM thrashing abort on {mods_preview or 'module'} at {t_active_slots}j {eff_t}t: "
+                        f"{pressure_desc} (RAM limit={shared_mem_mb}MiB). "
+                        f"单文件工作集持续超出物理内存并在 ZRAM 中高频换页抖动；请优化该模块的 decide +kernel 计算量、"
+                        f"拆分重定理或降低单文件峰值内存至物理内存以内后重新提交。"
+                    )
+                    break
             elif step_up_pending and ready and rung_idx > 0:
                 rung_idx -= 1
                 new_remaining = total - done_count

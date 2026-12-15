@@ -1,14 +1,19 @@
 [Unit]
-Description=Goldbach CI v4 Workers and Lean Sandboxes Resource Guardrail Slice
+Description=Goldbach CI v4 Workers and Lean Sandboxes Resource Guardrail Slice (zram-aware)
 Before=slices.target
 
 [Slice]
 MemoryAccounting=yes
+CPUAccounting=yes
 TasksAccounting=yes
-# On a 48C / 251 GiB host running 5 standard + 5 grh workers:
-# - Soft throttle & reclaim starts at 205 GiB (spilling cold pages to zstd zram)
-# - Hard cap at 230 GiB strictly reserves 21+ GiB for Linux OS, Master, and SSH tunnels
-# - Slice-wide swap cap at 448 GiB bounds total zram usage (backed by 512G zram with 128G physical mem_limit)
-MemoryHigh=205G
-MemoryMax=230G
-MemorySwapMax=448G
+# CRITICAL: zsmalloc physical backing for /dev/zram0 lives OUTSIDE cgroup accounting!
+# Always budget: MemoryMax + zram_mem_limit <= 0.90 * TotalRAM so OS/SSH/Master stay alive.
+#
+# Reference profile A — 256 GiB host (e.g. XUPT, zram mem_limit=64G):
+#   MemoryHigh=152G, MemoryMax=166G, MemorySwapMax=224G  (166G + 64G = 230G <= 251G)
+# Reference profile B — 128 GiB host (e.g. g9ae, zram mem_limit=34G):
+#   MemoryHigh=74G,  MemoryMax=80G,  MemorySwapMax=112G  (80G  + 34G = 114G <= 123G)
+MemoryHigh=152G
+MemoryMax=166G
+MemorySwapMax=224G
+CPUWeight=50

@@ -164,6 +164,17 @@ class LiveSandboxUsage:
     active_count: int = 0
 
 
+@dataclass(frozen=True)
+class PoolMemoryPressure:
+    """Point-in-time cgroup v2 memory, ZRAM swap, and PSI pressure snapshot for a worker's pool slice."""
+
+    ram_mb: float = 0.0
+    swap_mb: float = 0.0
+    psi_some_avg10: float = 0.0
+    psi_some_avg60: float = 0.0
+    psi_full_avg60: float = 0.0
+
+
 class SandboxRunner:
     """Runs lean / leck inside a per-command cgroup v2 transient service (systemd-run) or subprocess."""
 
@@ -241,6 +252,32 @@ class SandboxRunner:
         """Return (live_cpu_cores, live_mem_mb, peak_mem_mb, active_count) across all running sandboxes."""
         u = self.get_live_usage_detail()
         return u.cpu_cores, u.mem_mb, u.peak_mem_mb, u.active_count
+
+    def sample_pool_pressure(self) -> PoolMemoryPressure | None:
+        """Read per-worker pool slice RAM, ZRAM swap, and cgroup v2 PSI (`memory.pressure`).
+
+        Only samples the isolated per-worker `pool_slice` (never a shared host slice) so one
+        worker's thrashing can never falsely trigger backoff or abort on sibling workers.
+        Returns `None` on non-Linux, subprocess mode, or when cgroup v2 PSI is unavailable.
+        """
+        if self.mode != "systemd" or platform.system() != "Linux" or not self.pool_slice:
+            return None
+        cg_dir = _slice_cgroup_dir(self.pool_slice)
+        if not cg_dir.is_dir():
+            return None
+        psi = _read_cgroup_psi(cg_dir / "memory.pressure")
+        if psi is None:
+            return None
+        ram_bytes = _read_int(cg_dir / "memory.current")
+        swap_bytes = _read_int(cg_dir / "memory.swap.current")
+        some_avg10, some_avg60, full_avg60 = psi
+        return PoolMemoryPressure(
+            ram_mb=round(ram_bytes / (1024 * 1024), 2),
+            swap_mb=round(swap_bytes / (1024 * 1024), 2),
+            psi_some_avg10=some_avg10,
+            psi_some_avg60=some_avg60,
+            psi_full_avg60=full_avg60,
+        )
 
     def build_command(
         self,
@@ -603,6 +640,52 @@ def _read_cgroup_oom_count(path: Path) -> int:
 
 def _check_cgroup_oom(path: Path) -> bool:
     return _read_cgroup_oom_count(path) > 0
+
+
+def _parse_cgroup_psi(text: str) -> tuple[float, float, float] | None:
+    """Parse Linux cgroup v2 `memory.pressure` text -> `(some_avg10, some_avg60, full_avg60)`.
+
+    Expected format:
+        some avg10=0.00 avg60=18.42 avg300=12.30 total=3930631987
+        full avg10=0.00 avg60=14.10 avg300=12.30 total=3930049389
+    """
+    some_avg10: float | None = None
+    some_avg60: float | None = None
+    full_avg60: float = 0.0
+    for line in (text or "").splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        kind = parts[0]
+        if kind not in ("some", "full"):
+            continue
+        vals: dict[str, float] = {}
+        for tok in parts[1:]:
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            if k in ("avg10", "avg60"):
+                try:
+                    vals[k] = float(v)
+                except ValueError:
+                    pass
+        if kind == "some":
+            if "avg10" in vals:
+                some_avg10 = vals["avg10"]
+            if "avg60" in vals:
+                some_avg60 = vals["avg60"]
+        elif kind == "full" and "avg60" in vals:
+            full_avg60 = vals["avg60"]
+    if some_avg60 is None:
+        return None
+    return (some_avg10 if some_avg10 is not None else 0.0, some_avg60, full_avg60)
+
+
+def _read_cgroup_psi(path: Path) -> tuple[float, float, float] | None:
+    try:
+        return _parse_cgroup_psi(path.read_text(encoding="ascii"))
+    except OSError:
+        return None
 
 
 def _parse_systemd_show_props(output: str) -> tuple[str, int | None]:

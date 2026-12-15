@@ -320,6 +320,15 @@ class WorkerConfig(BaseModel):
     leck_oom_backoff_ladder: list[tuple[int, int]] = Field(
         default_factory=lambda: [(4, 1), (2, 1), (1, 1)]
     )
+    # Proactive ZRAM thrash backoff & single-job thrash abort (cgroup v2 swap + PSI some avg60).
+    # Distinguishes harmless cold swap residue (PSI ~ 0%) and brief spikes (< sustain window)
+    # from active ZRAM thrashing so jobs step down concurrency cleanly instead of stalling to timeout.
+    thrash_watch_enabled: bool = True
+    thrash_poll_interval_s: float = Field(default=5.0, ge=0.5, le=60.0)
+    thrash_swap_mb: int = Field(default=16384, ge=1024)
+    thrash_psi_some_avg60: float = Field(default=15.0, ge=1.0, le=100.0)
+    thrash_backoff_sustain_s: float = Field(default=120.0, ge=10.0)
+    thrash_abort_sustain_s: float = Field(default=300.0, ge=30.0)
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20
     log_flush_interval_s: float = 3.0
@@ -386,4 +395,19 @@ class WorkerConfig(BaseModel):
             cfg.olean_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_OLEAN_ZSTD_LEVEL"])))
         if os.environ.get("CI_WORKER_LECK_ZSTD_LEVEL"):
             cfg.leck_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_LECK_ZSTD_LEVEL"])))
+        if os.environ.get("CI_WORKER_THRASH_WATCH_ENABLED"):
+            cfg.thrash_watch_enabled = os.environ["CI_WORKER_THRASH_WATCH_ENABLED"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        if os.environ.get("CI_WORKER_THRASH_SWAP_MB"):
+            cfg.thrash_swap_mb = max(1024, int(os.environ["CI_WORKER_THRASH_SWAP_MB"]))
+        if os.environ.get("CI_WORKER_THRASH_PSI_SOME_AVG60"):
+            cfg.thrash_psi_some_avg60 = max(1.0, min(100.0, float(os.environ["CI_WORKER_THRASH_PSI_SOME_AVG60"])))
+        if os.environ.get("CI_WORKER_THRASH_BACKOFF_SUSTAIN_S"):
+            cfg.thrash_backoff_sustain_s = max(10.0, float(os.environ["CI_WORKER_THRASH_BACKOFF_SUSTAIN_S"]))
+        if os.environ.get("CI_WORKER_THRASH_ABORT_SUSTAIN_S"):
+            cfg.thrash_abort_sustain_s = max(30.0, float(os.environ["CI_WORKER_THRASH_ABORT_SUSTAIN_S"]))
         return cfg

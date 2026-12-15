@@ -434,6 +434,12 @@ class WorkerAgent:
             lean_bin=cfg.lean_bin,
             max_parallel=cfg.max_parallel_modules,
             oom_ladder=cfg.oom_backoff_ladder,
+            thrash_watch_enabled=cfg.thrash_watch_enabled,
+            thrash_poll_interval_s=cfg.thrash_poll_interval_s,
+            thrash_swap_mb=cfg.thrash_swap_mb,
+            thrash_psi_some_avg60=cfg.thrash_psi_some_avg60,
+            thrash_backoff_sustain_s=cfg.thrash_backoff_sustain_s,
+            thrash_abort_sustain_s=cfg.thrash_abort_sustain_s,
         )
         self.leck = LeckRunner(
             sandbox=self.sandbox,
