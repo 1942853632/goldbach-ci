@@ -168,6 +168,8 @@ def test_leck_upload_grants_restricted_to_trusted_workers(tmp_path: Path) -> Non
     assert {g.kind for g in trusted_grants} == {ArtifactKind.OLEAN, ArtifactKind.LECK_RECORD}
     assert all("artifacts/Conjectures/CITest/Demo/" in g.url for g in trusted_grants)
 
+    # Release in-flight reservation from the first grant check before testing UNTRUSTED gating on the same key
+    rt.release_inflight_uploads([(a.cache_key, a.kind) for a in artifacts])
     untrusted_grants = rt.issue_upload_grants_for_result(
         job_row=job_row, verdict=Verdict.ACCEPTED, artifacts=artifacts, trust=TrustLevel.UNTRUSTED
     )
@@ -1007,6 +1009,127 @@ def test_leck_query_objects_and_verified_leck_cache_survive_multi_hour_replay(tm
     assert inflight_obj.is_file()
     assert not raw_olean.exists()
     assert installed_obj.is_file()
+
+
+def test_first_writer_wins_cache_race_seal(tmp_path: Path) -> None:
+    """Parallel workers compiling the same uncached module cannot overwrite each other's cache."""
+    from goldbach_ci.shared.config import StorageConfig
+
+    # 1. SharedLocalCache first-writer-wins on both put_bytes and put_from_file
+    cache = SharedLocalCache(tmp_path / "local-cache")
+    ck = "a" * 64
+    p1 = cache.put_bytes(ArtifactKind.OLEAN, ck, b"worker-A-olean")
+    p2 = cache.put_bytes(ArtifactKind.OLEAN, ck, b"worker-B-olean")
+    assert p1 == p2
+    assert p1.read_bytes() == b"worker-A-olean"
+
+    src_a = tmp_path / "src_a.olean"
+    src_b = tmp_path / "src_b.olean"
+    src_a.write_bytes(b"file-A")
+    src_b.write_bytes(b"file-B")
+    ck2 = "b" * 64
+    pf1 = cache.put_from_file(ArtifactKind.OLEAN, ck2, src_a)
+    pf2 = cache.put_from_file(ArtifactKind.OLEAN, ck2, src_b)
+    assert pf1 == pf2
+    assert pf1.read_bytes() == b"file-A"
+
+    # 2. SQLite cache_objects first-writer-wins while available, allows re-register after eviction
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    store.register_cache_objects(
+        [
+            {
+                "cache_key": ck,
+                "kind": ArtifactKind.OLEAN,
+                "module": "Conjectures.Race.Mod",
+                "base_snapshot_id": "snap1",
+                "storage_key": "artifacts/Conjectures/Race/Mod/a.olean.zst",
+                "size_bytes": 100,
+                "sha256": "1" * 64,
+                "compression": "zstd:4",
+            }
+        ]
+    )
+    # Second racing worker tries to overwrite an already-available cache entry -> MUST be ignored
+    store.register_cache_objects(
+        [
+            {
+                "cache_key": ck,
+                "kind": ArtifactKind.OLEAN,
+                "module": "Conjectures.Race.Mod",
+                "base_snapshot_id": "snap1",
+                "storage_key": "artifacts/Conjectures/Race/Mod/b.olean.zst",
+                "size_bytes": 200,
+                "sha256": "2" * 64,
+                "compression": "zstd:4",
+            }
+        ]
+    )
+    row = store.lookup_cache_object(ck, ArtifactKind.OLEAN)
+    assert row is not None
+    assert row["sha256"] == "1" * 64
+    assert row["size_bytes"] == 100
+
+    # After explicit eviction, re-registering MUST succeed
+    store._conn.execute("UPDATE cache_objects SET status = 'evicted' WHERE cache_key = ?", (ck,))
+    store._conn.commit()
+    store.register_cache_object(
+        cache_key=ck,
+        kind=ArtifactKind.OLEAN,
+        module="Conjectures.Race.Mod",
+        base_snapshot_id="snap1",
+        storage_key="artifacts/Conjectures/Race/Mod/c.olean.zst",
+        size_bytes=300,
+        sha256="3" * 64,
+        compression="zstd:4",
+    )
+    row2 = store.lookup_cache_object(ck, ArtifactKind.OLEAN)
+    assert row2 is not None
+    assert row2["sha256"] == "3" * 64
+
+    # 3. MasterRuntime in-flight upload grant deduplication
+    cfg = MasterConfig(
+        public_url="http://testserver",
+        db_path=str(tmp_path / "master2.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
+        jwt_secret="j" * 40,
+        admin_token="admin-tok",
+        web_token="web-tok-1234",
+        storage=StorageConfig(backend="local", local_dir=str(tmp_path / "storage")),
+    )
+    cfg.ensure_runtime_secrets()
+    cfg.cache.remote_sync = True
+    store2 = MasterStore(Path(cfg.db_path), Path(cfg.logs_dir))
+    storage = LocalStorage(Path(cfg.storage.local_dir), cfg.public_url, cfg.jwt_secret)
+    repo = ProofRepoManager(cfg.github_sync)
+    runtime = MasterRuntime(cfg, store2, storage, repo)
+
+    art = ArtifactDescriptor(
+        cache_key="c" * 64,
+        kind=ArtifactKind.OLEAN,
+        module="Conjectures.Race.Mod",
+        size_bytes=512,
+        sha256="4" * 64,
+        compression="zstd:4",
+    )
+    job_row = {"job_id": "j1", "kind": JobKind.VERIFY_PROOF.value, "module": "Conjectures.Race.Mod"}
+    grants_a = runtime.issue_upload_grants_for_result(
+        job_row=job_row, verdict=Verdict.ACCEPTED, artifacts=[art], trust=TrustLevel.TRUSTED
+    )
+    assert len(grants_a) == 1
+    # Second racing worker finishing before Worker A completes upload gets NO duplicate grant
+    grants_b = runtime.issue_upload_grants_for_result(
+        job_row={**job_row, "job_id": "j2"}, verdict=Verdict.ACCEPTED, artifacts=[art], trust=TrustLevel.TRUSTED
+    )
+    assert grants_b == []
+    # Once released (e.g., if upload failed without registering), grant can be re-issued
+    runtime.release_inflight_uploads([(art.cache_key, art.kind)])
+    grants_c = runtime.issue_upload_grants_for_result(
+        job_row={**job_row, "job_id": "j3"}, verdict=Verdict.ACCEPTED, artifacts=[art], trust=TrustLevel.TRUSTED
+    )
+    assert len(grants_c) == 1
+    store.close()
+    store2.close()
+
 
 
 

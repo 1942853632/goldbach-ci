@@ -125,8 +125,10 @@ class SharedLocalCache:
         if dst.is_file():
             return dst
         if os.name == "posix" and src.is_file() and not src.is_symlink():
-            # Zero-copy atomic hardlink on the same filesystem: take root ownership and
-            # lock 0o444 first so sandboxed processes can never mutate the shared inode.
+            # Zero-copy kernel-atomic first-writer-wins hardlink on the same filesystem:
+            # take root ownership and lock 0o444 first so sandboxed processes can never
+            # mutate the shared inode, and `os.link(src, dst)` never replaces an existing
+            # immutable cache entry published concurrently by a co-located worker.
             try:
                 if hasattr(os, "geteuid") and os.geteuid() == 0:
                     os.chown(src, 0, 0)
@@ -136,13 +138,13 @@ class SharedLocalCache:
                 os.chmod(src, 0o444)
             except OSError:
                 pass
-            tmp_link = dst.parent / f".cache-link-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}"
             try:
-                os.link(src, tmp_link)
-                os.replace(tmp_link, dst)
+                os.link(src, dst)
+                return dst
+            except FileExistsError:
                 return dst
             except OSError:
-                tmp_link.unlink(missing_ok=True)
+                pass
         fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".cache-")
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -150,7 +152,12 @@ class SharedLocalCache:
             shutil.copyfile(src, tmp_path)
             if os.name == "posix":
                 os.chmod(tmp_path, 0o444)
-            os.replace(tmp_path, dst)
+                try:
+                    os.link(tmp_path, dst)
+                except FileExistsError:
+                    pass
+            elif not dst.is_file():
+                os.replace(tmp_path, dst)
         finally:
             tmp_path.unlink(missing_ok=True)
         return dst
@@ -158,13 +165,20 @@ class SharedLocalCache:
     def put_bytes(self, kind: ArtifactKind, cache_key: str, data: bytes) -> Path:
         dst = self.path_for(kind, cache_key)
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_file():
+            return dst
         fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".cache-")
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
             if os.name == "posix":
                 os.chmod(tmp_name, 0o444)
-            os.replace(tmp_name, dst)
+                try:
+                    os.link(tmp_name, dst)
+                except FileExistsError:
+                    pass
+            elif not dst.is_file():
+                os.replace(tmp_name, dst)
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)

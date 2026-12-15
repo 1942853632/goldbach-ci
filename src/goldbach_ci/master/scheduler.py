@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -69,6 +71,20 @@ class MasterRuntime:
         self._task_points_bulk_expires: float = 0.0
         self._task_points_bulk_lock = asyncio.Lock()
         self._merge_train_has_more: bool = False
+        # First-writer-wins in-flight upload reservation: prevents two parallel workers
+        # compiling the same uncached module from overwriting each other's OSS `.olean` /
+        # `.leck_record` objects (Lean 4.36 `.olean` bytes are not strictly deterministic,
+        # so overwriting `.olean` after a sibling's `leck_record` was produced causes Leck
+        # hash mismatches). Keyed by `(cache_key, kind) -> expiry_monotonic`.
+        self._inflight_uploads_lock = threading.Lock()
+        self._inflight_uploads: dict[tuple[str, ArtifactKind], float] = {}
+
+    def release_inflight_uploads(self, pairs: Sequence[tuple[str, ArtifactKind]]) -> None:
+        if not pairs:
+            return
+        with self._inflight_uploads_lock:
+            for pair in pairs:
+                self._inflight_uploads.pop(pair, None)
 
     def _web_origin(self) -> str:
         from urllib.parse import urlsplit
@@ -625,33 +641,45 @@ class MasterRuntime:
         existing_cache = self.store.lookup_cache_objects(lookup_pairs) if lookup_pairs else {}
 
         to_grant: list[tuple[ArtifactDescriptor, str]] = []
-        for art in artifacts:
-            if art.kind != ArtifactKind.BASE_SNAPSHOT:
-                # Security boundary: only trusted workers may publish Leck replay records/objects
-                if art.kind in (ArtifactKind.LECK_RECORD, ArtifactKind.LECK_OBJECT) and trust != TrustLevel.TRUSTED:
-                    continue
-                # Only allow uploading if accepted OR it's a rebuilt official dependency
-                if verdict != Verdict.ACCEPTED and not art.is_dep_rebuild:
-                    continue
-                if art.size_bytes > max_bytes:
-                    continue
-                if (art.cache_key, art.kind) in existing_cache:
-                    continue
-                storage_key = self.cache_storage_key(
-                    art.kind, art.cache_key, art.module, compression=art.compression
-                )
-            else:
-                if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
-                    continue
-                storage_key = f"snapshots/base/{art.cache_key}.tar.zst"
-            to_grant.append((art, storage_key))
+        reserved_pairs: list[tuple[str, ArtifactKind]] = []
+        now_mono = time.monotonic()
+        with self._inflight_uploads_lock:
+            expired = [k for k, exp in self._inflight_uploads.items() if exp <= now_mono]
+            for k in expired:
+                self._inflight_uploads.pop(k, None)
+            for art in artifacts:
+                if art.kind != ArtifactKind.BASE_SNAPSHOT:
+                    # Security boundary: only trusted workers may publish Leck replay records/objects
+                    if art.kind in (ArtifactKind.LECK_RECORD, ArtifactKind.LECK_OBJECT) and trust != TrustLevel.TRUSTED:
+                        continue
+                    # Only allow uploading if accepted OR it's a rebuilt official dependency
+                    if verdict != Verdict.ACCEPTED and not art.is_dep_rebuild:
+                        continue
+                    if art.size_bytes > max_bytes:
+                        continue
+                    pair = (art.cache_key, art.kind)
+                    if pair in existing_cache or pair in self._inflight_uploads:
+                        continue
+                    storage_key = self.cache_storage_key(
+                        art.kind, art.cache_key, art.module, compression=art.compression
+                    )
+                    reserved_pairs.append(pair)
+                else:
+                    if not is_base_job or verdict != Verdict.ACCEPTED or trust != TrustLevel.TRUSTED:
+                        continue
+                    storage_key = f"snapshots/base/{art.cache_key}.tar.zst"
+                to_grant.append((art, storage_key))
 
-        # Scale upload presigned TTL up for multi-GiB batches so trailing PUTs never expire with HTTP 403
-        total_upload_bytes = sum(max(0, int(art.size_bytes)) for art, _ in to_grant)
-        upload_ttl = self.cfg.storage.presign_ttl_seconds
-        if total_upload_bytes > 4 * 1024**3:
-            estimated_ttl = int(total_upload_bytes / (20 * 1024 * 1024)) + 1800
-            upload_ttl = max(upload_ttl, min(14400, estimated_ttl))
+            # Scale upload presigned TTL up for multi-GiB batches so trailing PUTs never expire with HTTP 403
+            total_upload_bytes = sum(max(0, int(art.size_bytes)) for art, _ in to_grant)
+            upload_ttl = self.cfg.storage.presign_ttl_seconds
+            if total_upload_bytes > 4 * 1024**3:
+                estimated_ttl = int(total_upload_bytes / (20 * 1024 * 1024)) + 1800
+                upload_ttl = max(upload_ttl, min(14400, estimated_ttl))
+
+            reserve_until = now_mono + min(float(upload_ttl), 600.0)
+            for pair in reserved_pairs:
+                self._inflight_uploads[pair] = reserve_until
 
         grants: list[PresignedGrant] = []
         for art, storage_key in to_grant:

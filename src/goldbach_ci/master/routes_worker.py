@@ -481,6 +481,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 for rec in to_register:
                     master_store.register_cache_object(**rec)
             registered = len(to_register)
+        if req.uploaded and hasattr(runtime, "release_inflight_uploads"):
+            runtime.release_inflight_uploads([(item.cache_key, item.kind) for item in req.uploaded])
         if conflict_delete_keys:
             async def _del_late(skey: str) -> None:
                 async with sem:

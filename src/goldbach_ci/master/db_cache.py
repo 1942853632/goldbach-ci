@@ -95,6 +95,7 @@ class CacheAndOutboxMixin:
                     sha256 = excluded.sha256,
                     compression = excluded.compression,
                     status = 'available'
+                WHERE cache_objects.status != 'available'
                 """,
                 params,
             )
@@ -124,6 +125,7 @@ class CacheAndOutboxMixin:
                     sha256 = excluded.sha256,
                     compression = excluded.compression,
                     status = 'available'
+                WHERE cache_objects.status != 'available'
                 """,
                 (cache_key, kind.value, module, base_snapshot_id, storage_key, size_bytes, sha256, compression, utc_iso()),
             )
