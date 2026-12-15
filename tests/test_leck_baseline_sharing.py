@@ -1,8 +1,12 @@
-"""Tests for decoupled GRH vs standard Leck baseline selection across tiers.
+"""Tests for unified full Leck baseline sharing across tiers & exact `uses_grh` propagation.
 
-Ensures pure non-GRH modules routed to `grh` workers still generate/reuse `leck_record`s
-under the `standard` baseline (`[Mathlib, ResearchSupport.Defs]`), while transitively-GRH
-jobs routed to `standard` workers still use the `grh` baseline.
+Ensures:
+1. Master persists & propagates exact transitive `uses_grh` for routing/policy/telemetry.
+2. `LeckRunner.verify_submission` ALWAYS uses the unified full base snapshot
+   (`[Mathlib, ResearchSupport.Defs, Main, Statements]`) regardless of `uses_grh` or tier,
+   so `grh` and `standard` workers share ONE single Leck Merkle keyspace with zero cache splits.
+3. `LeckRunner.check_statement` preserves the `["Mathlib"]` fast-path for pure-Mathlib goals,
+   and uses the exact same unified full baseline for non-pure-Mathlib goals (matching `verify_submission`).
 """
 
 from __future__ import annotations
@@ -32,7 +36,8 @@ from goldbach_ci.shared.protocol import (
 )
 from goldbach_ci.worker.agent import WorkerAgent
 from goldbach_ci.worker.compiler import CompiledModule, DagCompileResult
-from goldbach_ci.worker.leck_runner import LeckOutcome
+from goldbach_ci.worker.leck_runner import LeckOutcome, LeckRunner, compute_baseline_identity
+from goldbach_ci.worker.sandbox import ExecResult
 
 
 def _make_tar_gz(files: dict[str, str]) -> bytes:
@@ -514,3 +519,181 @@ async def test_worker_statement_job_selects_leck_baseline_without_tier_bias(
     res, _ = await agent._run_statement_job(lease, job_tmp, lambda _line: None, asyncio.Event())
     assert res.verdict == Verdict.ACCEPTED
     assert captured["uses_grh"] is expected_uses_grh
+
+
+def _make_full_base_dir(tmp_path: Path) -> tuple[Path, list[Path]]:
+    base_dir = tmp_path / "base"
+    root_lib = base_dir / "lean" / ".lake" / "build" / "lib" / "lean"
+    (root_lib / "ResearchSupport").mkdir(parents=True)
+    (root_lib / "ResearchSupport" / "Defs.olean").write_bytes(b"defs")
+    (root_lib / "Main.olean").write_bytes(b"main")
+    (root_lib / "Statements.olean").write_bytes(b"stmts")
+    mathlib_lib = base_dir / "lean" / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean"
+    mathlib_lib.mkdir(parents=True)
+    (mathlib_lib / "Mathlib.olean").write_bytes(b"mathlib")
+    (base_dir / "lean" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    return base_dir, [root_lib, mathlib_lib]
+
+
+@pytest.mark.asyncio
+async def test_verify_submission_always_uses_unified_full_baseline(tmp_path: Path) -> None:
+    """`verify_submission` produces identical unified full baseline for both `uses_grh=False` and `uses_grh=True`."""
+    base_dir, base_dirs = _make_full_base_dir(tmp_path)
+    out_root = tmp_path / "out"
+    (out_root / "Conjectures" / "Foo").mkdir(parents=True)
+    (out_root / "Conjectures" / "Foo" / "Bar.olean").write_bytes(b"fake-olean")
+    entry_file = tmp_path / "src" / "Conjectures" / "Foo" / "Bar.lean"
+    entry_file.parent.mkdir(parents=True)
+    entry_file.write_text("import Mathlib\ntheorem bar : 1 + 1 = 2 := rfl\n", encoding="utf-8")
+
+    limits = ResourceLimits(
+        cpus=4.0,
+        memory_mb=16384,
+        compile_timeout_s=300,
+        replay_timeout_s=300,
+        job_timeout_s=600,
+    )
+
+    manifests: dict[bool, dict] = {}
+    for flag in (False, True):
+        work_dir = tmp_path / f"work_{flag}"
+        work_dir.mkdir(parents=True)
+        leck_store = tmp_path / f"leck_{flag}"
+
+        class _FakeSandbox:
+            async def run(self, cmd, **_kwargs):
+                manifests[flag] = json.loads((work_dir / "prepared.json").read_text(encoding="utf-8"))
+                return ExecResult(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "matches_goal": True,
+                            "module_outcome": "verified",
+                            "theorem": "bar",
+                            "axioms": [],
+                            "modules": [
+                                {"module": "Conjectures.Foo.Bar", "key": "a" * 64, "outcome": "verified"}
+                            ],
+                        }
+                    ),
+                    stderr="",
+                    wall_s=0.1,
+                    peak_mem_mb=64.0,
+                )
+
+            def get_live_usage_detail(self):
+                return SimpleNamespace(mem_mb=64.0, ram_mb=64.0, swap_mb=0.0)
+
+        runner = LeckRunner(
+            sandbox=_FakeSandbox(),  # type: ignore[arg-type]
+            lean_bin="/bin/true",
+            leck_bin="/bin/true",
+            leck_worker_bin="/bin/true",
+        )
+        out = await runner.verify_submission(
+            kind="verify_proof",
+            module="Conjectures.Foo.Bar",
+            entry_file=entry_file,
+            statement_text="1 + 1 = 2",
+            statement_imports=["Mathlib"],
+            work_dir=work_dir,
+            out_root=out_root,
+            base_dir=base_dir,
+            leck_store_dir=leck_store,
+            files_sha256={},
+            limits=limits,
+            log_fn=lambda _s: None,
+            compiled_modules=["Conjectures.Foo.Bar"],
+            uses_grh=flag,
+        )
+        assert out.verdict == Verdict.ACCEPTED
+
+    expected_mods = ["Mathlib", "ResearchSupport.Defs", "Main", "Statements"]
+    expected_id = compute_baseline_identity(base_dir, base_dirs, expected_mods)
+    assert manifests[False]["baseline"]["modules"] == expected_mods
+    assert manifests[True]["baseline"]["modules"] == expected_mods
+    assert manifests[False]["baseline"]["identity"] == expected_id
+    assert manifests[True]["baseline"]["identity"] == expected_id
+
+
+@pytest.mark.asyncio
+async def test_check_statement_uses_unified_baseline_for_non_pure_mathlib_and_mathlib_fastpath(
+    tmp_path: Path,
+) -> None:
+    """`check_statement` keeps `['Mathlib']` fast-path for pure Mathlib, and unified full baseline otherwise."""
+    base_dir, base_dirs = _make_full_base_dir(tmp_path)
+    out_root = tmp_path / "out"
+    (out_root / "Conjectures" / "Foo").mkdir(parents=True)
+    (out_root / "Conjectures" / "Foo" / "Dep.olean").write_bytes(b"dep")
+    limits = ResourceLimits(
+        cpus=4.0,
+        memory_mb=16384,
+        compile_timeout_s=300,
+        replay_timeout_s=300,
+        job_timeout_s=600,
+    )
+
+    cmds: list[list[str]] = []
+
+    class _FakeSandbox:
+        async def run(self, cmd, **_kwargs):
+            cmds.append(list(cmd))
+            return ExecResult(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "outcome": "verified",
+                        "code": "issued",
+                        "goal_id": "1" * 64,
+                        "object": "2" * 64,
+                    }
+                ),
+                stderr="",
+                wall_s=0.1,
+                peak_mem_mb=64.0,
+            )
+
+    runner = LeckRunner(
+        sandbox=_FakeSandbox(),  # type: ignore[arg-type]
+        lean_bin="/bin/true",
+        leck_bin="/bin/true",
+        leck_worker_bin="/bin/true",
+    )
+
+    # 1. Pure Mathlib statement -> keeps ["Mathlib"] warmed-snapshot fast-path
+    w1 = tmp_path / "w_pure"
+    w1.mkdir()
+    out1 = await runner.check_statement(
+        statement_text="1 + 1 = 2",
+        statement_imports=["Mathlib"],
+        work_dir=w1,
+        base_dir=base_dir,
+        limits=limits,
+        log_fn=lambda _s: None,
+        leck_store_dir=tmp_path / "leck1",
+        uses_grh=False,
+    )
+    assert out1.verdict == Verdict.ACCEPTED
+    bm1 = [cmds[0][i + 1] for i, a in enumerate(cmds[0]) if a == "--baseline-module"]
+    assert bm1 == ["Mathlib"]
+
+    # 2. Community-import statement with uses_grh=False -> MUST match unified full baseline
+    w2 = tmp_path / "w_comm"
+    w2.mkdir()
+    out2 = await runner.check_statement(
+        statement_text="1 + 1 = 2",
+        statement_imports=["Mathlib", "Conjectures.Foo.Dep"],
+        work_dir=w2,
+        base_dir=base_dir,
+        limits=limits,
+        log_fn=lambda _s: None,
+        out_root=out_root,
+        leck_store_dir=tmp_path / "leck2",
+        uses_grh=False,
+    )
+    assert out2.verdict == Verdict.ACCEPTED
+    expected_mods = ["Mathlib", "ResearchSupport.Defs", "Main", "Statements"]
+    bm2 = [cmds[1][i + 1] for i, a in enumerate(cmds[1]) if a == "--baseline-module"]
+    bid2 = cmds[1][cmds[1].index("--baseline-identity") + 1]
+    assert bm2 == expected_mods
+    assert bid2 == compute_baseline_identity(base_dir, base_dirs, expected_mods)

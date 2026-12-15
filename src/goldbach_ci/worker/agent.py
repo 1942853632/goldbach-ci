@@ -1301,10 +1301,9 @@ class WorkerAgent:
             for p in src_root.rglob("*.lean")
             for imp in parse_imports_fast(p.read_text(encoding="utf-8", errors="replace"))
         )
-        # Only enable the GRH Leck baseline (Main/Statements) when the job actually depends on
-        # GRH imports (directly or transitively via external_dag). Non-GRH jobs routed to `grh`
-        # workers must stay on the `standard` baseline so `grh` and `standard` workers share
-        # identical Leck Merkle keys and never miss each other's cached `leck_record`s.
+        # Propagate exact transitive GRH usage for telemetry/policy; LeckRunner always
+        # uses the unified full base snapshot across all tiers so `grh` and `standard`
+        # workers share one single Leck Merkle keyspace with zero cross-tier cache misses.
         uses_grh = (
             (bool(lease.uses_grh) or direct_grh)
             if lease.uses_grh is not None

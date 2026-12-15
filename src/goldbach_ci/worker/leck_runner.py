@@ -1010,16 +1010,20 @@ class LeckRunner:
                 except OSError:
                     pass
 
+            # Always use the unified full base foundation (all available immutable base
+            # modules: Mathlib, ResearchSupport.Defs, Main, Statements) regardless of
+            # `uses_grh` or worker tier. This guarantees `grh` and `standard` workers
+            # compute identical Leck Merkle keys and share 100% of cached `leck_record`s;
+            # `uses_grh` remains strictly for policy/routing, never for splitting cache keys.
             b_mods: list[str] = []
             if any((d / "Mathlib.olean").is_file() for d in base_dirs):
                 b_mods.append("Mathlib")
             if any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
                 b_mods.append("ResearchSupport.Defs")
-            if eff_uses_grh:
-                if any((d / "Main.olean").is_file() for d in base_dirs):
-                    b_mods.append("Main")
-                if any((d / "Statements.olean").is_file() for d in base_dirs):
-                    b_mods.append("Statements")
+            if any((d / "Main.olean").is_file() for d in base_dirs):
+                b_mods.append("Main")
+            if any((d / "Statements.olean").is_file() for d in base_dirs):
+                b_mods.append("Statements")
 
             prepared_manifest: dict = {
                 "targets": [module],
@@ -1043,9 +1047,10 @@ class LeckRunner:
             _prepare_manifest_sync
         )
         if prepared_mod_count > 1 or prep_wall_s >= 1.0:
+            baseline_tag = "unified" if "Main" in baseline_mods else "standard"
             log_fn(
                 f"[LECK] Prepared {prepared_mod_count} modules for replay "
-                f"(baseline={'grh' if uses_grh else 'standard'} reused={parts_reused} hashed={parts_hashed} wall={prep_wall_s:.2f}s)"
+                f"(baseline={baseline_tag} reused={parts_reused} hashed={parts_hashed} wall={prep_wall_s:.2f}s)"
             )
         prepared_file = work_dir / "prepared.json"
 
@@ -1626,11 +1631,10 @@ class LeckRunner:
                     baseline_mods.append("Mathlib")
                 if _module_olean_exists(base_dirs, "ResearchSupport.Defs"):
                     baseline_mods.append("ResearchSupport.Defs")
-                if uses_grh or any(is_grh_import(imp) for imp in imports):
-                    if _module_olean_exists(base_dirs, "Main"):
-                        baseline_mods.append("Main")
-                    if _module_olean_exists(base_dirs, "Statements"):
-                        baseline_mods.append("Statements")
+                if _module_olean_exists(base_dirs, "Main"):
+                    baseline_mods.append("Main")
+                if _module_olean_exists(base_dirs, "Statements"):
+                    baseline_mods.append("Statements")
                 for imp in imports:
                     if is_base_import(imp) and imp not in baseline_mods and _module_olean_exists(base_dirs, imp):
                         baseline_mods.append(imp)
