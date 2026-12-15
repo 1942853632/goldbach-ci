@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`4.2.16`) — Agent 与开发者交接指南 (`AGENTS.md`)
+# Goldbach CI v4 (`4.5.22`) — Agent 与开发者交接指南 (`AGENTS.md`)
 
 本文件面向在 `Goldbach-Proofs/goldbach-ci`（`main` 分支，CI v4）进行开发、运维、升级或跨仓联调的 AI Agent 与人类开发者。
 

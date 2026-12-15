@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`4.2.6`) — 生产部署、可控超售扩容与运维交接指南
+# Goldbach CI v4 (`4.5.22`) — 生产部署、可控超售扩容与运维交接指南
 
 本指南面向生产运维与交接，完整覆盖：
 1. **全新生产部署**（Master + 多实例 `standard` / `grh` Worker + 阿里云 OSS + Nginx TLS + GitHub Merge Train）

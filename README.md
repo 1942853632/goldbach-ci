@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 (`v4.2.16`)
+# Goldbach CI v4 (`v4.5.22`)
 
 > **专为大规模 Lean 4（`v4.36.0`）数学形式化证明打造的分布式弹性核验集群**  
 > 支撑 [Goldbach-Proofs](https://www.goldbach.tech) 协作证明平台 · 零 Jenkins · 零 Docker · 零 `native_decide` 独立内核重放
@@ -9,7 +9,7 @@
 
 在哥德巴赫猜想协作证明平台上，每天都有大量人类研究者与 AI Agent 提交动辄**数万行代码、上百个模块、几十 GiB 内存峰值**的 Lean 4 数学证明。传统 CI（GitHub Actions / Jenkins + Docker）在这种“超重型形式化编译 + 纯内核核验”场景下很容易内存炸穿、缓存抖动或彻底卡死。
 
-**Goldbach Elastic CI v4** 是一套从零重写的专用核验基础设施：
+**Goldbach CI v4** 是一套从零重写的专用核验基础设施：
 
 - **干掉 Jenkins 与 Docker**：轻量 FastAPI Master（重启 < 2 秒、零中断在跑任务）+ 原生 Linux `systemd-run` / `cgroup v2` 毫秒级沙箱。
 - **把 256 GiB 物理机当 1 TiB 用**：针对 Lean 堆“脉冲尖峰 + ~2.6× 高可压缩率”特点，采用 **768 GiB 纯内存 `zstd zram` 气囊 + 双层 `cgroup v2` 护栏**，单槽稳扛 **128 GiB** 尖峰，同机并发从旧版 `2×48G + 4×16G` 跃升至 **`8～16 × GRH`**。

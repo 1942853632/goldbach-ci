@@ -1,4 +1,4 @@
-# Goldbach Elastic CI v4 文档索引
+# Goldbach CI v4 文档索引
 
 本目录按主题拆分，方便不同角色的读者直接定位所需资料：
 
