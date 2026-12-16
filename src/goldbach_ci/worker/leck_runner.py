@@ -1418,15 +1418,11 @@ class LeckRunner:
 
             if not matched:
                 code = str(report.get("code") or "goal_mismatch")
-                mod_reasons = [
-                    f"{m.get('module')}: {m.get('reason') or m.get('code')}"
-                    for m in (report.get("modules") or [])
-                    if isinstance(m, dict) and m.get("outcome") != "verified"
-                ]
+                mod_diag = _format_failed_module_reasons(report.get("modules") or ())
                 diag = str(
                     report.get("reason")
                     or report.get("message")
-                    or ("; ".join(mod_reasons) if mod_reasons else "")
+                    or mod_diag
                     or f"leck refused submission ({code})"
                 )
                 log_fn(f"[LECK] REJECTED ({code}, {eff_j}j/{eff_t}t) wall={res.wall_s:.2f}s: {diag}")
@@ -1918,6 +1914,40 @@ class LeckRunner:
             replay_ms=elapsed_ms,
             peak_mem_mb=res.peak_mem_mb,
         )
+
+
+def _format_failed_module_reasons(modules: Sequence[object], *, max_items: int = 12) -> str:
+    """Summarize failing Leck `ModuleReport` entries with root causes first.
+
+    Supports both Leck's current `ModuleReport` schema (`name` / `state` / `reason`, where
+    passing states are `reused` or `replayed`) and legacy mock entries (`module` / `outcome`).
+    """
+    primary: list[str] = []
+    secondary: list[str] = []
+    for entry in modules:
+        if not isinstance(entry, dict):
+            continue
+        state = str(entry.get("state") or "").strip().lower()
+        outcome = str(entry.get("outcome") or "").strip().lower()
+        if state in {"reused", "replayed", "verified"} or outcome == "verified":
+            continue
+        raw_reason = entry.get("reason") or entry.get("code")
+        if not state and not outcome and not raw_reason:
+            continue
+        mod_name = str(entry.get("name") or entry.get("module") or "<unknown>").strip()
+        reason = str(raw_reason or state or outcome or "verification failed").strip()
+        formatted = f"{mod_name}: {reason}"
+        if reason.startswith("blocked by ") or reason == "a required dependency failed":
+            secondary.append(formatted)
+        else:
+            primary.append(formatted)
+    ordered = [*primary, *secondary]
+    if not ordered:
+        return ""
+    if max_items > 0 and len(ordered) > max_items:
+        shown = "; ".join(ordered[:max_items])
+        return f"{shown} (+{len(ordered) - max_items} more)"
+    return "; ".join(ordered)
 
 
 def _parse_json_tail(stdout: str) -> dict | None:

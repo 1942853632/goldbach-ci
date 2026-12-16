@@ -644,6 +644,13 @@ class SharedLocalCache:
                 return False, 0
             resolved_targets.append(target)
         for target in resolved_targets:
+            if os.name == "posix":
+                try:
+                    st = target.stat()
+                    if (st.st_mode & 0o444) != 0o444:
+                        os.chmod(target, 0o644)
+                except OSError:
+                    pass
             try:
                 os.utime(target, None)
             except OSError:
