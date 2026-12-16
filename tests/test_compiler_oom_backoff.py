@@ -16,9 +16,10 @@ from goldbach_ci.worker.sandbox import ExecResult
 class FakeSandbox:
     """Controllable sandbox double that records (cmd, env, cpus, mem, active_count) and simulates OOM/errors."""
 
-    def __init__(self, handler: Any, *, sandbox_swap_mb: int = 0) -> None:
+    def __init__(self, handler: Any, *, sandbox_swap_mb: int = 0, mode: str = "systemd") -> None:
         self.handler = handler
         self.sandbox_swap_mb = sandbox_swap_mb
+        self.mode = mode
         self.calls: list[dict[str, Any]] = []
         self.active: int = 0
 
@@ -587,3 +588,49 @@ def test_per_worker_shared_pool_slice_and_ram_zram_peak_formatting(
 
     assert sandbox_mod.format_mem_peak(14848.0, 14848.0, 0.0) == "14.50GiB"
     assert sandbox_mod.format_mem_peak(27033.6, 16384.0, 10649.6) == "26.40GiB (ram=16.00+zram=10.40)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "returncode", "stderr", "expected_code"),
+    [
+        ("systemd", 226, "Failed at step NAMESPACE\nadditional details", "sandbox_launch_failed"),
+        (
+            "systemd",
+            1,
+            "Failed to start transient service unit: Unit gbci-job-1.service already exists.\n",
+            "sandbox_launch_failed",
+        ),
+        ("systemd", 1, "error: type mismatch", "compile_error"),
+        ("subprocess", 226, "Failed at step NAMESPACE", "compile_error"),
+    ],
+)
+async def test_sandbox_launch_failure_vs_lean_error(
+    tmp_path: Path, mode: str, returncode: int, stderr: str, expected_code: str
+) -> None:
+    dag = {"Conjectures.Test.Broken": []}
+    src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
+    limits = ResourceLimits(cpus=8.0, memory_mb=16384, compile_timeout_s=300, replay_timeout_s=300)
+
+    async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
+        return ExecResult(returncode=returncode, stdout="", stderr=stderr, wall_s=0.01, peak_mem_mb=400.0)
+
+    logs: list[str] = []
+    compiler = DagCompiler(sandbox=FakeSandbox(handler, mode=mode), lean_bin="lean", max_parallel=4)  # type: ignore[arg-type]
+    res = await compiler.compile_dag(
+        dag=dag,
+        src_root=src_root,
+        out_root=out_root,
+        base_olean_dirs=[],
+        limits=limits,
+        log_fn=logs.append,
+    )
+
+    assert res.ok is False
+    assert res.error_code == expected_code
+    if expected_code == "sandbox_launch_failed":
+        assert f"exit {returncode}" in res.diagnostic
+        assert any("[FAIL] LAUNCH" in line for line in logs)
+        if returncode == 226:
+            assert "Failed at step NAMESPACE" in res.diagnostic
+            assert "additional details" not in res.diagnostic

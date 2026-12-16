@@ -1084,7 +1084,11 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         metrics.compile_final_profile = f"{sub_res.final_profile[0]}j{sub_res.final_profile[1]}t"
         if not sub_res.ok:
             metrics.failure_phase = JobPhase.COMPILING.value
-            verdict = Verdict.ERROR if sub_res.error_code == "cancelled" else Verdict.REJECTED
+            verdict = (
+                Verdict.ERROR
+                if sub_res.error_code in ("cancelled", "sandbox_launch_failed")
+                else Verdict.REJECTED
+            )
             diag = sub_res.diagnostic
             if sub_res.error_code == "compile_timeout" and metrics.compile_completion_ratio is not None:
                 diag = (

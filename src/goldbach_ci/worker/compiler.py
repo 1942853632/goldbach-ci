@@ -20,6 +20,7 @@ from .sandbox import (
     SandboxRunner,
     format_exec_failure,
     format_mem_peak,
+    is_sandbox_launch_failure,
 )
 
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
@@ -494,6 +495,21 @@ class DagCompiler:
                     )
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
+                    sandbox_mode = getattr(self.sandbox, "mode", None)
+                    if is_sandbox_launch_failure(res, sandbox_mode=sandbox_mode):
+                        stderr_line = (res.stderr or "").strip().partition("\n")[0]
+                        detail = f": {stderr_line}" if stderr_line else ""
+                        log_fn(f"[FAIL] LAUNCH {mod}  exit={res.returncode}  {stderr_line}".rstrip())
+                        return (
+                            mod,
+                            None,
+                            "sandbox_launch_failed",
+                            f"sandbox launch failed on {mod} (exit {res.returncode}){detail}",
+                            res.peak_mem_mb,
+                            res.peak_ram_mb,
+                            res.peak_swap_mb,
+                            dyn_slots,
+                        )
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
                     diag = _extract_lean_error_diag(combined, res.returncode, limit=2000, res=res)
                     sig_tag = f"  sig={res.killed_signal_name}" if res.killed_signal_name else ""

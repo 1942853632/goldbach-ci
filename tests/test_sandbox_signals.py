@@ -17,6 +17,7 @@ from goldbach_ci.worker.sandbox import (
     _inspect_and_cleanup_systemd_unit,
     _parse_systemd_show_props,
     format_exec_failure,
+    is_sandbox_launch_failure,
     signal_name,
 )
 
@@ -220,3 +221,158 @@ async def test_dag_compiler_reports_sigxfsz_as_fsize_limit_exceeded(tmp_path: Pa
     assert "LimitFSIZE=1024 MiB" in res.diagnostic
     assert any("sig=SIGXFSZ" in line for line in logs)
     assert res.backoff_steps == 0
+
+
+def test_is_sandbox_launch_failure_detection() -> None:
+    # Systemd exec-setup exit codes 200-243 -> launch failure in systemd mode only
+    res_ns = ExecResult(returncode=226, stdout="", stderr="Failed at step NAMESPACE", wall_s=0.01, peak_mem_mb=0.0)
+    assert is_sandbox_launch_failure(res_ns, sandbox_mode="systemd") is True
+    assert is_sandbox_launch_failure(res_ns, sandbox_mode="subprocess") is False
+    assert is_sandbox_launch_failure(res_ns, sandbox_mode=None) is False
+
+    res_exec = ExecResult(returncode=203, stdout="", stderr="Failed at step EXEC", wall_s=0.01, peak_mem_mb=0.0)
+    assert is_sandbox_launch_failure(res_exec, sandbox_mode="systemd") is True
+
+    # systemd-run exit 1 with transient unit or D-Bus error
+    res_unit = ExecResult(
+        returncode=1,
+        stdout="",
+        stderr="Failed to start transient service unit: Unit gbci-job-1.service already exists.\n",
+        wall_s=0.01,
+        peak_mem_mb=0.0,
+    )
+    assert is_sandbox_launch_failure(res_unit, sandbox_mode="systemd") is True
+    assert is_sandbox_launch_failure(res_unit, sandbox_mode="subprocess") is False
+
+    res_bus = ExecResult(
+        returncode=1,
+        stdout="",
+        stderr="Failed to connect to bus: No such file or directory\n",
+        wall_s=0.01,
+        peak_mem_mb=0.0,
+    )
+    assert is_sandbox_launch_failure(res_bus, sandbox_mode="systemd") is True
+
+    # Pre-flagged ExecResult.launch_failed is always honored
+    res_flag = ExecResult(returncode=1, stdout="", stderr="", wall_s=0.01, peak_mem_mb=0.0, launch_failed=True)
+    assert is_sandbox_launch_failure(res_flag, sandbox_mode=None) is True
+
+    # Real Lean error (even quoting the systemd message mid-line) must NOT be treated as a launch failure
+    res_lean = ExecResult(
+        returncode=1,
+        stdout="",
+        stderr='Foo.lean:10:5: error: unexpected "Failed to start transient service unit"',
+        wall_s=0.5,
+        peak_mem_mb=200.0,
+    )
+    assert is_sandbox_launch_failure(res_lean, sandbox_mode="systemd") is False
+
+    # Signal kills, OOMs, timeouts, cancellations, and rc=0 are NOT launch failures
+    res_xfsz = ExecResult(
+        returncode=255,
+        stdout="",
+        stderr="",
+        wall_s=10.0,
+        peak_mem_mb=1000.0,
+        killed_signal=SIG_XFSZ,
+        killed_signal_name="SIGXFSZ",
+    )
+    assert is_sandbox_launch_failure(res_xfsz, sandbox_mode="systemd") is False
+    res_oom = ExecResult(returncode=226, stdout="", stderr="", wall_s=1.0, peak_mem_mb=100.0, oom_killed=True)
+    assert is_sandbox_launch_failure(res_oom, sandbox_mode="systemd") is False
+    res_ok = ExecResult(returncode=0, stdout="", stderr="Failed to start transient service unit", wall_s=0.1, peak_mem_mb=1.0)
+    assert is_sandbox_launch_failure(res_ok, sandbox_mode="systemd") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_code", "expected_verdict"),
+    [
+        ("sandbox_launch_failed", "error"),
+        ("compile_error", "rejected"),
+    ],
+)
+async def test_worker_agent_maps_sandbox_launch_failed_to_error_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+    expected_verdict: str,
+) -> None:
+    import asyncio
+    import io
+    import tarfile
+    import time
+
+    from goldbach_ci.shared.config import WorkerConfig
+    from goldbach_ci.shared.hashing import sha256_bytes
+    from goldbach_ci.shared.protocol import JobKind, WorkerLeaseResponse
+    from goldbach_ci.worker.agent import WorkerAgent
+    from goldbach_ci.worker.compiler import DagCompileResult
+
+    buf = io.BytesIO()
+    src_bytes = b"theorem test : True := trivial\n"
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("lean/Conjectures/Cuts/TaskTest.lean")
+        info.size = len(src_bytes)
+        tf.addfile(info, io.BytesIO(src_bytes))
+    raw_bundle = buf.getvalue()
+
+    cfg = WorkerConfig(
+        work_dir=str(tmp_path / "work"),
+        cache_dir=str(tmp_path / "cache"),
+        base_dir=str(tmp_path / "base"),
+        expected_lean_version="4.36.0",
+    )
+    agent = WorkerAgent(cfg)
+
+    async def fake_download(_url: str, *, category: str = "") -> bytes:
+        return raw_bundle
+
+    async def fake_phase(*args, **kwargs) -> None:
+        return None
+
+    async def fake_compile_dag(*args, **kwargs) -> DagCompileResult:
+        return DagCompileResult(
+            ok=False,
+            compiled={},
+            total_ms=12,
+            peak_mem_mb=10.0,
+            error_code=error_code,
+            diagnostic=f"simulated {error_code}",
+        )
+
+    monkeypatch.setattr(agent, "_download_bytes", fake_download)
+    monkeypatch.setattr(agent, "_report_phase", fake_phase)
+    monkeypatch.setattr(agent.compiler, "compile_dag", fake_compile_dag)
+
+    lease = WorkerLeaseResponse(
+        job_id="job_launch_err_001",
+        task_id="L-goldbach-cut-launch-test",
+        attempt=1,
+        lease_token="lease_tok_launch_001",
+        lease_expires_at=time.time() + 600.0,
+        kind=JobKind.VERIFY_PROOF,
+        tier="standard",
+        module="Conjectures.Cuts.TaskTest",
+        entry_file="lean/Conjectures/Cuts/TaskTest.lean",
+        frozen_statement="theorem test : True := trivial",
+        statement_imports=["Mathlib"],
+        submission_dag={"Conjectures.Cuts.TaskTest": []},
+        external_dag={},
+        external_sources_sha256={},
+        bundle_get_url="https://example.invalid/bundle.tar.gz",
+        bundle_sha256=sha256_bytes(raw_bundle),
+        remote_cache_enabled=False,
+        resource_limits=ResourceLimits(cpus=4.0, memory_mb=4096, compile_timeout_s=300, replay_timeout_s=300),
+    )
+
+    job_tmp = tmp_path / "work" / "job_launch_err_001"
+    job_tmp.mkdir(parents=True)
+    result_req, _ = await agent._run_proof_job(
+        lease,
+        job_tmp,
+        log_line=lambda _msg: None,
+        cancel_event=asyncio.Event(),
+    )
+    assert result_req.verdict.value == expected_verdict
+    assert result_req.error_code == error_code

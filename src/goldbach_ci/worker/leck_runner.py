@@ -65,7 +65,7 @@ from .leck_progress import (
 from .leck_progress import (
     LECK_PROGRESS_PREFIX as LECK_PROGRESS_PREFIX,
 )
-from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak
+from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak, is_sandbox_launch_failure
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -186,6 +186,15 @@ class LeckRunner:
             return LeckOutcome(Verdict.ERROR, "precompiled_audit_timeout", "artifact audit timed out", **stats)
         if result.oom_killed:
             return LeckOutcome(Verdict.ERROR, "precompiled_audit_oom", "artifact audit exceeded its memory limit", **stats)
+        if is_sandbox_launch_failure(result, sandbox_mode=getattr(self.sandbox, "mode", None)):
+            stderr_line = (result.stderr or "").strip().partition("\n")[0]
+            detail = f": {stderr_line}" if stderr_line else ""
+            return LeckOutcome(
+                Verdict.ERROR,
+                "sandbox_launch_failed",
+                f"sandbox launch failed during precompiled audit (exit {result.returncode}){detail}",
+                **stats,
+            )
         records = []
         try:
             records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -632,8 +641,18 @@ class LeckRunner:
                     diag = (sig_note or raw_out or f"leck exited {res.returncode}")[-2000:]
                 sig_tag = f" sig={res.killed_signal_name}" if res.killed_signal_name else ""
                 log_fn(f"[LECK] FAIL ({eff_j}j/{eff_t}t) rc={res.returncode}{sig_tag}: {diag}")
-                verdict = Verdict.REJECTED if (res.returncode == 1 or res.killed_signal == SIG_XFSZ) else Verdict.ERROR
-                err_code = "fsize_limit_exceeded" if res.killed_signal == SIG_XFSZ else "leck_failed"
+                launch_failed = is_sandbox_launch_failure(res, sandbox_mode=getattr(self.sandbox, "mode", None))
+                verdict = (
+                    Verdict.REJECTED
+                    if (res.returncode == 1 or res.killed_signal == SIG_XFSZ) and not launch_failed
+                    else Verdict.ERROR
+                )
+                if launch_failed:
+                    err_code = "sandbox_launch_failed"
+                elif res.killed_signal == SIG_XFSZ:
+                    err_code = "fsize_limit_exceeded"
+                else:
+                    err_code = "leck_failed"
                 return LeckOutcome(
                     verdict,
                     err_code,
@@ -1083,7 +1102,12 @@ class LeckRunner:
             else:
                 diag = (sig_note or raw_out or f"leck goal exited {res.returncode}")[-2000:]
             sig_tag = f" sig={res.killed_signal_name}" if res.killed_signal_name else ""
-            err_code = "fsize_limit_exceeded" if res.killed_signal == SIG_XFSZ else "leck_failed"
+            if is_sandbox_launch_failure(res, sandbox_mode=getattr(self.sandbox, "mode", None)):
+                err_code = "sandbox_launch_failed"
+            elif res.killed_signal == SIG_XFSZ:
+                err_code = "fsize_limit_exceeded"
+            else:
+                err_code = "leck_failed"
             log_fn(f"[STMT] ERROR ({err_code}) rc={res.returncode}{sig_tag} wall={res.wall_s:.2f}s: {diag}")
             return LeckOutcome(
                 Verdict.ERROR,

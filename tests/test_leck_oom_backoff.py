@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from goldbach_ci.shared.protocol import ResourceLimits, Verdict
 from goldbach_ci.worker.leck_runner import LeckRunner, build_leck_ladder
 from goldbach_ci.worker.sandbox import ExecResult
@@ -15,8 +17,9 @@ from goldbach_ci.worker.sandbox import ExecResult
 class FakeLeckSandbox:
     """Controllable sandbox double for `leck match` invocations."""
 
-    def __init__(self, handler: Any) -> None:
+    def __init__(self, handler: Any, *, mode: str = "systemd") -> None:
         self.handler = handler
+        self.mode = mode
         self.calls: list[dict[str, Any]] = []
 
     async def run(
@@ -333,3 +336,56 @@ def test_sandbox_streams_stderr_lines_and_large_stdout(tmp_path: Path) -> None:
     assert len(seen) == 2
     assert seen[0].startswith("@leck-progress ")
     assert len(res.stdout) > 150000
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stderr", "expected_verdict", "expected_code"),
+    [
+        (
+            1,
+            "Failed to start transient service unit: Unit gbci-job-1.service already exists.",
+            Verdict.ERROR,
+            "sandbox_launch_failed",
+        ),
+        (226, "Failed at step NAMESPACE", Verdict.ERROR, "sandbox_launch_failed"),
+        (1, "leck: replay failed", Verdict.REJECTED, "leck_failed"),
+    ],
+)
+def test_leck_runner_launch_failure_is_error(
+    tmp_path: Path,
+    returncode: int,
+    stderr: str,
+    expected_verdict: Verdict,
+    expected_code: str,
+) -> None:
+    mods = ["Conjectures.Cuts.TaskSingle"]
+    work_dir, out_root, base_dir, store_dir, entry = _setup_fake_submission(tmp_path, mods)
+
+    async def handler(_rec: dict[str, Any]) -> ExecResult:
+        return ExecResult(returncode=returncode, stdout="", stderr=stderr, wall_s=0.1, peak_mem_mb=100.0)
+
+    runner = LeckRunner(
+        sandbox=FakeLeckSandbox(handler, mode="systemd"),  # type: ignore[arg-type]
+        lean_bin="lean",
+        leck_bin="leck",
+        leck_worker_bin="leck-worker",
+    )
+    out = asyncio.run(
+        runner.verify_submission(
+            kind="verify_proof",
+            module=mods[0],
+            entry_file=entry,
+            statement_text="True",
+            work_dir=work_dir,
+            out_root=out_root,
+            base_dir=base_dir,
+            leck_store_dir=store_dir,
+            files_sha256={"lean/Conjectures/Cuts/TaskSingle.lean": "b" * 64},
+            limits=ResourceLimits(cpus=16.0, memory_mb=65536, compile_timeout_s=600, replay_timeout_s=600),
+            log_fn=lambda _: None,
+            compiled_modules=mods,
+            submission_module_count=1,
+        )
+    )
+    assert out.verdict == expected_verdict
+    assert out.error_code == expected_code

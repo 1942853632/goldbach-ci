@@ -60,6 +60,14 @@ _POSIX_SIGNAL_NAMES: dict[int, str] = {
 SIG_KILL = 9
 SIG_XFSZ = 25
 
+# systemd.exec(5) reserves exit codes 200-243 for pre-exec service setup failures (e.g. 203/EXEC, 226/NAMESPACE).
+SYSTEMD_EXEC_EXIT_MIN = 200
+SYSTEMD_EXEC_EXIT_MAX = 243
+_SYSTEMD_LAUNCH_ERR_PREFIXES = (
+    "Failed to start transient service unit",
+    "Failed to connect to bus",
+)
+
 
 def signal_name(sig: int) -> str:
     """Resolve a POSIX signal number to its canonical name (e.g. 25 -> 'SIGXFSZ')."""
@@ -87,6 +95,28 @@ class ExecResult:
     killed_signal_name: str = ""
     systemd_result: str = ""
     fsize_limit_mb: int = 0
+    launch_failed: bool = False
+
+
+def _has_systemd_launch_stderr(stderr: str) -> bool:
+    for line in (stderr or "").splitlines():
+        stripped = line.lstrip()
+        if any(stripped.startswith(prefix) for prefix in _SYSTEMD_LAUNCH_ERR_PREFIXES):
+            return True
+    return False
+
+
+def is_sandbox_launch_failure(res: ExecResult, *, sandbox_mode: str | None = "systemd") -> bool:
+    """Return True when systemd-run failed before the sandboxed tool could execute."""
+    if res.launch_failed:
+        return True
+    if sandbox_mode != "systemd":
+        return False
+    if res.returncode == 0 or res.timed_out or res.oom_killed or res.cancelled or res.killed_signal is not None:
+        return False
+    if SYSTEMD_EXEC_EXIT_MIN <= res.returncode <= SYSTEMD_EXEC_EXIT_MAX:
+        return True
+    return _has_systemd_launch_stderr(res.stderr)
 
 
 def format_exec_failure(res: ExecResult, tool: str = "process") -> str:
@@ -581,11 +611,22 @@ class SandboxRunner:
         else:
             killed_signal = None
 
+        stdout_text = out_b.decode("utf-8", errors="replace")
+        stderr_text = err_b.decode("utf-8", errors="replace")
+        systemd_launch_err = (
+            bool(unit)
+            and rc != 0
+            and not timed_out
+            and not cancelled
+            and killed_signal is None
+            and (SYSTEMD_EXEC_EXIT_MIN <= rc <= SYSTEMD_EXEC_EXIT_MAX or _has_systemd_launch_stderr(stderr_text))
+        )
         non_kill_signal = killed_signal is not None and killed_signal != SIG_KILL and systemd_result != "oom-kill"
         parent_oom = (
             parent_slice_cg is not None
             and rc != 0
             and not non_kill_signal
+            and not systemd_launch_err
             and _read_cgroup_oom_count(parent_slice_cg / "memory.events") > parent_oom_before
         )
         oom = (
@@ -597,8 +638,8 @@ class SandboxRunner:
         ) and not timed_out and not cancelled
         return ExecResult(
             returncode=rc,
-            stdout=out_b.decode("utf-8", errors="replace"),
-            stderr=err_b.decode("utf-8", errors="replace"),
+            stdout=stdout_text,
+            stderr=stderr_text,
             wall_s=wall_s,
             peak_mem_mb=round(peak_total_bytes / (1024 * 1024), 2),
             peak_ram_mb=round(peak_ram_bytes / (1024 * 1024), 2),
@@ -610,6 +651,7 @@ class SandboxRunner:
             killed_signal_name=killed_signal_name,
             systemd_result=systemd_result,
             fsize_limit_mb=int(limits.fsize_mb),
+            launch_failed=systemd_launch_err and not oom,
         )
 
 
