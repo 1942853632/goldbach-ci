@@ -303,6 +303,8 @@ class WorkerConfig(BaseModel):
     lean_bin: str = "lean"
     leck_bin: str = "leck"
     leck_worker_bin: str = "leck-worker"
+    # Optional absolute path to the unpacked Linux x86_64 Leck v0.5.4 release (contains bin/).
+    leck_kernel_shadow_dir: str = ""
     expected_lean_version: str = "4.36.0"
     mock_executor: bool = False  # Only for local tests / dev dry-run without Lean
 

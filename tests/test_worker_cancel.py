@@ -284,3 +284,44 @@ async def test_execute_leased_job_ignores_403_result_when_already_cancelled(
     # Should submit /result exactly once and NOT fall back to a second worker_exception POST
     assert len(result_calls) == 1
     assert result_calls[0]["error_code"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict,enabled,expected", [
+    (Verdict.ACCEPTED, True, True),
+    (Verdict.ACCEPTED, False, False),
+    (Verdict.REJECTED, True, False),
+])
+async def test_kernel_shadow_runs_only_after_accepted_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: Verdict, enabled: bool, expected: bool,
+) -> None:
+    from goldbach_ci.shared.protocol import JobResultRequest
+    from goldbach_ci.worker import agent as agent_module
+
+    agent = _make_agent(tmp_path)
+    agent.cfg.leck_kernel_shadow_dir = str(tmp_path / "release") if enabled else ""
+    lease = _make_lease()
+    events: list[str] = []
+
+    class Client:
+        async def post(self, url: str, json: dict[str, Any], headers: dict[str, str]) -> httpx2.Response:
+            if url.endswith("/result"):
+                events.append(json["verdict"])
+                return httpx2.Response(
+                    200, json={"recorded": True, "upload_grants": []}, request=httpx2.Request("POST", f"http://localhost{url}"),
+                )
+            return httpx2.Response(200, json={"accepted_offset": 0, "truncated": False})
+
+    async def formal(*args: Any) -> tuple[JobResultRequest, dict]:
+        return JobResultRequest(lease_token=lease.lease_token, verdict=verdict), {}
+
+    async def shadow(**kwargs: Any) -> None:
+        assert (kwargs["work_dir"] / "prepared.json").parent.is_dir()
+        events.append("shadow")
+        raise OSError("shadow launch failed")
+
+    agent._client = Client()  # type: ignore[assignment]
+    monkeypatch.setattr(agent, "_run_proof_job", formal)
+    monkeypatch.setattr(agent_module, "observe_kernel_shadow", shadow, raising=False)
+    await agent._execute_leased_job(lease)
+    assert events == [verdict.value] + (["shadow"] if expected else [])

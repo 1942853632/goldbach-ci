@@ -66,6 +66,7 @@ from .leck_runner import (
     index_leck_records,
     install_leck_bundle_manifest,
 )
+from .leck_shadow import observe_kernel_shadow
 from .mock_executor import WorkerMockExecutorMixin
 from .runtime_helpers import (
     _ORPHAN_REAP_INTERVAL_S,
@@ -677,6 +678,23 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                         job_id,
                         exc_info=True,
                     )
+            if (
+                self.cfg.leck_kernel_shadow_dir
+                and result_resp.recorded
+                and not self.cfg.mock_executor
+                and lease.kind in (JobKind.VERIFY_PROOF, JobKind.REFUTE)
+                and result_req.verdict == Verdict.ACCEPTED
+                and not cancel_event.is_set()
+                and not self._stop.is_set()
+            ):
+                try:
+                    await observe_kernel_shadow(
+                        cfg=self.cfg, work_dir=job_tmp, base_dir=self.base_dir,
+                        limits=lease.resource_limits, module=lease.module, job_id=job_id,
+                        stop_event=self._stop,
+                    )
+                except Exception:
+                    LOG.warning("Leck kernel shadow failed for job %s", job_id, exc_info=True)
         except Exception as exc:
             LOG.exception("Unhandled error in job %s", job_id)
             log_line(f"[FATAL] {exc}")
