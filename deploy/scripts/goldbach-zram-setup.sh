@@ -2,12 +2,12 @@
 set -euo pipefail
 
 # Idempotent setup for a zstd ZRAM swap device (priority 100 > disk swap).
-# CRITICAL: Always enforce (slice MemoryMax + ZRAM_MEM_LIMIT) <= 0.90 * TotalRAM
+# CRITICAL: Always enforce (slice MemoryMax + ZRAM_MEM_LIMIT) <= TotalRAM - 8..15G
 # because zsmalloc backing pages are charged to kernel slab outside cgroup v2 limits!
-#   - 256 GiB host default: ZRAM_SIZE=512G, ZRAM_MEM_LIMIT=64G (paired with slice MemoryMax=166G)
-#   - 128 GiB host override: ZRAM_SIZE=384G, ZRAM_MEM_LIMIT=34G (paired with slice MemoryMax=80G)
+#   - 256 GiB host default: ZRAM_SIZE=512G, ZRAM_MEM_LIMIT=32G (paired with slice MemoryMax=204G)
+#   - 128 GiB host override: ZRAM_SIZE=384G, ZRAM_MEM_LIMIT=16G (paired with slice MemoryMax=100G)
 ZRAM_SIZE="${ZRAM_SIZE:-512G}"
-ZRAM_MEM_LIMIT="${ZRAM_MEM_LIMIT:-64G}"
+ZRAM_MEM_LIMIT="${ZRAM_MEM_LIMIT:-32G}"
 
 if swapon --show=NAME --noheadings | grep -qE '^/dev/zram'; then
   exit 0

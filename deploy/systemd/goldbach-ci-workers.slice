@@ -7,13 +7,15 @@ MemoryAccounting=yes
 CPUAccounting=yes
 TasksAccounting=yes
 # CRITICAL: zsmalloc physical backing for /dev/zram0 lives OUTSIDE cgroup accounting!
-# Always budget: MemoryMax + zram_mem_limit <= 0.90 * TotalRAM so OS/SSH/Master stay alive.
+# With v4.5.22 PSI+Swap ZRAM thrash guard + 5m zram-compact.timer active, keep ZRAM
+# compact and give maximum physical RAM to workers while reserving 8-15 GiB for OS/Master:
+#   MemoryMax + zram_mem_limit <= TotalRAM - 8..15G
 #
-# Reference profile A — 256 GiB host (e.g. XUPT, zram mem_limit=64G):
-#   MemoryHigh=152G, MemoryMax=166G, MemorySwapMax=224G  (166G + 64G = 230G <= 251G)
-# Reference profile B — 128 GiB host (e.g. g9ae, zram mem_limit=34G):
-#   MemoryHigh=74G,  MemoryMax=80G,  MemorySwapMax=112G  (80G  + 34G = 114G <= 123G)
-MemoryHigh=152G
-MemoryMax=166G
+# Reference profile A — 256 GiB host (e.g. XUPT, zram mem_limit=32G):
+#   MemoryHigh=192G, MemoryMax=204G, MemorySwapMax=224G  (204G + 32G = 236G <= 251G)
+# Reference profile B — 128 GiB host (e.g. g9ae, zram mem_limit=16G):
+#   MemoryHigh=94G,  MemoryMax=100G, MemorySwapMax=112G  (100G + 16G = 116G <= 123.7G)
+MemoryHigh=192G
+MemoryMax=204G
 MemorySwapMax=224G
 CPUWeight=50
