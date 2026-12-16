@@ -31,6 +31,8 @@ LOG = logging.getLogger("goldbach_ci.git_repo")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 PIN_REF_PREFIX = "refs/goldbach-ci/pins/"
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_PR_MERGE_RETRYABLE_STATUSES = frozenset({405, 429, 500, 502, 503, 504})
+_PR_MERGE_RETRY_DELAYS_S: tuple[float, ...] = (1.0, 2.0, 4.0)
 
 
 def _b64url(raw: bytes) -> bytes:
@@ -792,33 +794,145 @@ class ProofRepoManager:
             )
         title = f"ci(merge-train): merge {len(committed)} verified proof(s)"
         async with httpx2.AsyncClient(timeout=45.0) as client:
-            create = await client.post(
-                f"https://api.github.com/repos/{self.cfg.repo}/pulls",
-                headers=headers,
-                json={"title": title, "head": head_branch, "base": base_branch, "body": "\n".join(rows)},
-            )
-            create.raise_for_status()
+            try:
+                create = await client.post(
+                    f"https://api.github.com/repos/{self.cfg.repo}/pulls",
+                    headers=headers,
+                    json={"title": title, "head": head_branch, "base": base_branch, "body": "\n".join(rows)},
+                )
+                create.raise_for_status()
+            except Exception:
+                await self._cleanup_remote_branch(client, headers, head_branch, pr_num=None)
+                raise
+
             pr = create.json()
             pr_num = int(pr["number"])
             pr_url = str(pr["html_url"])
-            merge = await client.put(
-                f"https://api.github.com/repos/{self.cfg.repo}/pulls/{pr_num}/merge",
-                headers=headers,
-                json={"merge_method": "merge"},
-            )
-            merge.raise_for_status()
-            merged_sha = str(merge.json().get("sha") or "") or None
+            merged_sha: str | None = None
+            last_exc: Exception | None = None
+
+            for attempt in range(len(_PR_MERGE_RETRY_DELAYS_S) + 1):
+                try:
+                    merge = await client.put(
+                        f"https://api.github.com/repos/{self.cfg.repo}/pulls/{pr_num}/merge",
+                        headers=headers,
+                        json={"merge_method": "merge"},
+                    )
+                    merge.raise_for_status()
+                    merged_sha = str(merge.json().get("sha") or "") or None
+                    last_exc = None
+                    break
+                except httpx2.HTTPStatusError as exc:
+                    last_exc = exc
+                    status = exc.response.status_code if exc.response is not None else 0
+                    recovered, recovered_sha = await self._check_pr_merged(client, headers, pr_num)
+                    if recovered:
+                        merged_sha = recovered_sha
+                        last_exc = None
+                        LOG.warning(
+                            "GitHub returned HTTP %d merging PR #%d, but PR is already merged (sha=%s)",
+                            status,
+                            pr_num,
+                            merged_sha or "unknown",
+                        )
+                        break
+                    if status not in _PR_MERGE_RETRYABLE_STATUSES or attempt >= len(_PR_MERGE_RETRY_DELAYS_S):
+                        break
+                    delay = _PR_MERGE_RETRY_DELAYS_S[attempt]
+                    LOG.warning(
+                        "Transient HTTP %d merging PR #%d (attempt %d/%d); retrying in %.1fs",
+                        status,
+                        pr_num,
+                        attempt + 1,
+                        len(_PR_MERGE_RETRY_DELAYS_S) + 1,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                except httpx2.TransportError as exc:
+                    last_exc = exc
+                    recovered, recovered_sha = await self._check_pr_merged(client, headers, pr_num)
+                    if recovered:
+                        merged_sha = recovered_sha
+                        last_exc = None
+                        LOG.warning(
+                            "Transport error (%s) merging PR #%d, but PR is already merged (sha=%s)",
+                            exc,
+                            pr_num,
+                            merged_sha or "unknown",
+                        )
+                        break
+                    if attempt >= len(_PR_MERGE_RETRY_DELAYS_S):
+                        break
+                    delay = _PR_MERGE_RETRY_DELAYS_S[attempt]
+                    LOG.warning(
+                        "Transient transport error merging PR #%d (attempt %d/%d): %s; retrying in %.1fs",
+                        pr_num,
+                        attempt + 1,
+                        len(_PR_MERGE_RETRY_DELAYS_S) + 1,
+                        exc,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+
+            if last_exc is not None:
+                await self._close_orphaned_pr(client, headers, pr_num, head_branch)
+                raise last_exc
+
             # Best-effort cleanup of merged branch (must never fail an already-merged PR!)
-            try:
-                await client.delete(
-                    f"https://api.github.com/repos/{self.cfg.repo}/git/refs/heads/{head_branch}",
-                    headers=headers,
-                )
-            except Exception as exc:
-                LOG.warning(
-                    "Best-effort cleanup of merged branch %s (PR #%d) failed: %s",
-                    head_branch,
-                    pr_num,
-                    exc,
-                )
+            await self._cleanup_remote_branch(client, headers, head_branch, pr_num=pr_num)
             return pr_url, pr_num, merged_sha
+
+    async def _check_pr_merged(
+        self,
+        client: httpx2.AsyncClient,
+        headers: dict[str, str],
+        pr_num: int,
+    ) -> tuple[bool, str | None]:
+        """Probe GitHub to verify whether a PR actually merged despite a 5xx/timeout response."""
+        try:
+            resp = await client.get(
+                f"https://api.github.com/repos/{self.cfg.repo}/pulls/{pr_num}",
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("merged"):
+                return True, str(data.get("merge_commit_sha") or "") or None
+        except Exception as exc:
+            LOG.warning("Best-effort merge status probe for PR #%d failed: %s", pr_num, exc)
+        return False, None
+
+    async def _cleanup_remote_branch(
+        self,
+        client: httpx2.AsyncClient,
+        headers: dict[str, str],
+        head_branch: str,
+        *,
+        pr_num: int | None,
+    ) -> None:
+        try:
+            await client.delete(
+                f"https://api.github.com/repos/{self.cfg.repo}/git/refs/heads/{head_branch}",
+                headers=headers,
+            )
+        except Exception as exc:
+            suffix = f" (PR #{pr_num})" if pr_num is not None else ""
+            LOG.warning("Best-effort cleanup of branch %s%s failed: %s", head_branch, suffix, exc)
+
+    async def _close_orphaned_pr(
+        self,
+        client: httpx2.AsyncClient,
+        headers: dict[str, str],
+        pr_num: int,
+        head_branch: str,
+    ) -> None:
+        """Close an unmerged merge-train PR and delete its remote branch so failed batches don't leak orphans."""
+        try:
+            await client.patch(
+                f"https://api.github.com/repos/{self.cfg.repo}/pulls/{pr_num}",
+                headers=headers,
+                json={"state": "closed"},
+            )
+        except Exception as exc:
+            LOG.warning("Best-effort close of orphaned PR #%d failed: %s", pr_num, exc)
+        await self._cleanup_remote_branch(client, headers, head_branch, pr_num=pr_num)
