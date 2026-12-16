@@ -4,14 +4,34 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
 import re
+import shutil
 import tarfile
+import tempfile
 import zlib
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .lean_source import (
+    ATTRIBUTE_END_RE,
+    ATTRIBUTE_OPEN_RE,
+    LF_RE,
+    SPACE_RE,
+    Cursor,
+    LeanSource,
+    Position,
+    leading_lines,
+    line_spans,
+    match_option,
+    parse_import_line,
+    read_header_imports,
+    strip_comments,
+    tactic_bomb_line,
+    temporary_text,
+)
 from .protocol import BundleProfile
 
 LEAN_TOOLCHAIN_LOCKED = "4.36.0"
@@ -23,6 +43,9 @@ MAX_BUNDLE_ARCHIVE_BYTES = 20 * 1024 * 1024  # 20 MiB compressed .tar.gz cap
 EXTENDED_BUNDLE_ARCHIVE_BYTES = 24 * 1024 * 1024  # Allow gzip overhead on a 20 MiB tar.
 MAX_BUNDLE_DECOMPRESSED_BYTES = 18 * 1024 * 1024
 EXTENDED_BUNDLE_DECOMPRESSED_BYTES = 20 * 1024 * 1024
+PUBLISH_ADMIN_ARCHIVE_BYTES = 100 * 1024 * 1024
+PUBLISH_ADMIN_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+_ARCHIVE_READ_CHUNK_BYTES = 64 * 1024
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
 MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 transitive external Conjectures.* modules
 
@@ -54,16 +77,23 @@ BUNDLE_LIMITS = {
     BundleProfile.ADMIN: BundleLimits(
         None,
         None,
-        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
-        EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
-        EXTENDED_BUNDLE_ARCHIVE_BYTES,
+        PUBLISH_ADMIN_TOTAL_BYTES,
+        PUBLISH_ADMIN_TOTAL_BYTES,
+        PUBLISH_ADMIN_ARCHIVE_BYTES,
+    ),
+    BundleProfile.PUBLISH: BundleLimits(
+        None,
+        MAX_SINGLE_FILE_BYTES,
+        PUBLISH_ADMIN_TOTAL_BYTES,
+        PUBLISH_ADMIN_TOTAL_BYTES,
+        PUBLISH_ADMIN_ARCHIVE_BYTES,
     ),
 }
 
 SEGMENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
 MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 ENTRY_RELPATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
-IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z0-9_.]+)$")
+IMPORT_LINE_RE = re.compile(r"^(?:public )?import ([A-Za-z0-9_.]+)$")
 ANY_IMPORT_WORD_RE = re.compile(r"\bimport\b")
 LEADING_ADD_RE = re.compile(r"^\s*add_\w+", re.MULTILINE)
 TIGHT_PERCENT_RE = re.compile(r"[A-Za-z0-9_]%|%[A-Za-z0-9_]")
@@ -211,7 +241,7 @@ class GuardResult:
     violations: list[GuardViolation]
     entry_file: str = ""
     entry_module: str = ""
-    files: dict[str, bytes] | None = None
+    files: dict[str, bytes | Path] | None = None
     submission_dag: dict[str, list[str]] | None = None
     external_dag: dict[str, list[str]] | None = None
     uses_grh: bool = False
@@ -402,256 +432,510 @@ def validate_statement_text(statement: str) -> list[GuardViolation]:
     return violations
 
 
+class _DecompressedLimitExceeded(Exception):
+    pass
+
+
+class _BoundedGzipReader:
+    """Limit decompressed reads while allowing tarfile to consume the archive incrementally."""
+
+    def __init__(self, stream: gzip.GzipFile, limit: int) -> None:
+        self.stream = stream
+        self.limit = limit
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = _ARCHIVE_READ_CHUNK_BYTES
+        size = min(size, _ARCHIVE_READ_CHUNK_BYTES)
+        if size == 0:
+            return b""
+        remaining = self.limit - self.bytes_read
+        chunk = self.stream.read(min(size, remaining + 1))
+        self.bytes_read += len(chunk)
+        if self.bytes_read > self.limit:
+            raise _DecompressedLimitExceeded
+        return chunk
+
+
+def _drain_member(stream: Any, size: int, sink: Any = None, *, keep_data: bool = False) -> bytes | None:
+    """Consume one tar member in bounded chunks, optionally copying to a sink or byte buffer."""
+    buffer = io.BytesIO() if sink is None and keep_data else None
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(remaining, _ARCHIVE_READ_CHUNK_BYTES))
+        if not chunk:
+            return None
+        if sink is not None:
+            sink.write(chunk)
+        elif buffer is not None:
+            buffer.write(chunk)
+        remaining -= len(chunk)
+    return buffer.getvalue() if buffer is not None else b""
+
+
+def _safe_archive_path(raw_name: str) -> GuardViolation | None:
+    path = PurePosixPath(raw_name)
+    if raw_name.startswith("/") or any(part in ("", ".", "..") for part in path.parts):
+        return GuardViolation(raw_name, "unsafe_path", "absolute or traversal path rejected")
+    if any(part.startswith(".") for part in path.parts):
+        return GuardViolation(raw_name, "hidden_file", "hidden files or directories are forbidden")
+    return None
+
+
+def _precompiled_source_path(raw_name: str) -> tuple[str, str] | None:
+    for suffix in (".olean.server", ".olean.private", ".olean"):
+        if raw_name.endswith(suffix):
+            return raw_name[: -len(suffix)] + ".lean", suffix
+    return None
+
+
 def extract_and_validate_tar_gz(
     raw_archive: bytes,
     *,
     bundle_profile: BundleProfile = BundleProfile.STANDARD,
-) -> tuple[dict[str, bytes], list[GuardViolation]]:
-    """Safely unpack a pure-.lean .tar.gz in memory with strict anti-bomb and path checks."""
+    precompiled: bool = False,
+    artifact_root: Path | None = None,
+    source_root: Path | None = None,
+) -> tuple[dict[str, bytes | Path], list[GuardViolation]]:
+    """Stream a bounded .tar.gz and return source files plus archive-policy violations."""
     violations: list[GuardViolation] = []
     limits = BUNDLE_LIMITS[bundle_profile]
     if len(raw_archive) > limits.max_archive_bytes:
         return {}, [
             GuardViolation("<archive>", "archive_too_large", f"archive exceeds {limits.max_archive_bytes} bytes")
         ]
+    if precompiled and bundle_profile != BundleProfile.ADMIN:
+        violations.append(
+            GuardViolation("<archive>", "precompiled_requires_admin", "precompiled artifacts require the admin profile")
+        )
 
-    files: dict[str, bytes] = {}
-    total_bytes = 0
-    try:
-        with gzip.GzipFile(fileobj=io.BytesIO(raw_archive), mode="rb") as gz:
-            tar_bytes = gz.read(limits.max_decompressed_bytes + 1)
-        if len(tar_bytes) > limits.max_decompressed_bytes:
-            return {}, [
-                GuardViolation(
-                    "<archive>",
-                    "decompressed_payload_too_large",
-                    f"decompressed tar exceeds {limits.max_decompressed_bytes} bytes",
+    files: dict[str, bytes | Path] = {}
+    source_paths: set[str] = set()
+    olean_paths: set[str] = set()
+    server_paths: set[str] = set()
+    private_paths: set[str] = set()
+    seen_files: set[str] = set()
+    total_file_bytes = 0
+    source_file_count = 0
+    staged_artifacts: dict[str, Path] = {}
+    stage_root: Path | None = None
+    resolved_artifact_root: Path | None = None
+
+    def consume_file(tf: tarfile.TarFile, member: tarfile.TarInfo, *, keep_source: bool,
+                     stage_relpath: str | None) -> bytes | Path | None:
+        nonlocal stage_root, resolved_artifact_root
+        stream = tf.extractfile(member)
+        if stream is None:
+            violations.append(GuardViolation(member.name, "unreadable_entry", "failed to read archive entry"))
+            return None
+
+        sink = None
+        source_path = None
+        if keep_source and source_root is not None:
+            try:
+                source_root.mkdir(parents=True, exist_ok=True)
+                source_path = source_root / f"source-{source_file_count:08d}.lean"
+                sink = source_path.open("xb")
+            except OSError as exc:
+                violations.append(GuardViolation(member.name, "source_write_failed", str(exc)))
+                keep_source = False
+                source_path = None
+        if stage_relpath is not None and artifact_root is not None:
+            try:
+                if stage_root is None:
+                    artifact_root.mkdir(parents=True, exist_ok=True)
+                    resolved_artifact_root = artifact_root.resolve()
+                    stage_root = Path(tempfile.mkdtemp(prefix=".precompiled-", dir=resolved_artifact_root))
+                staged_path = stage_root / stage_relpath.removeprefix("lean/")
+                staged_path.parent.mkdir(parents=True, exist_ok=True)
+                sink = staged_path.open("wb")
+                staged_artifacts[stage_relpath] = staged_path
+            except OSError as exc:
+                violations.append(
+                    GuardViolation(member.name, "artifact_write_failed", f"failed to stage precompiled artifact: {exc}")
                 )
-            ]
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-            for member in tf:
-                raw_name = member.name.replace("\\", "/")
-                if raw_name.startswith("./"):
-                    raw_name = raw_name[2:]
-                raw_name = raw_name.rstrip("/")
-                if member.size < 0:
-                    return {}, [GuardViolation(raw_name, "invalid_entry_size", "negative tar member size")]
-                if not raw_name or raw_name == ".":
-                    continue
-                if member.isdir():
-                    continue
-                if not member.isfile() or member.issparse():
+
+        try:
+            with stream:
+                content = _drain_member(stream, member.size, sink=sink, keep_data=keep_source)
+                if content is None:
                     violations.append(
-                        GuardViolation(raw_name, "disallowed_entry_type", "only regular .lean files are allowed")
+                        GuardViolation(member.name, "truncated_entry", "archive entry ended before its declared size")
                     )
-                    continue
-                p = PurePosixPath(raw_name)
-                if raw_name.startswith("/") or any(part in ("", ".", "..") for part in p.parts):
-                    violations.append(GuardViolation(raw_name, "unsafe_path", "absolute or traversal path rejected"))
-                    continue
-                if any(part.startswith(".") for part in p.parts):
-                    violations.append(
-                        GuardViolation(raw_name, "hidden_file", "hidden files or directories are forbidden")
-                    )
-                    continue
-                if not raw_name.endswith(".lean"):
-                    violations.append(GuardViolation(raw_name, "non_lean_file", "only .lean files may be included"))
-                    continue
-                if limits.max_file_bytes is not None and member.size > limits.max_file_bytes:
-                    violations.append(
-                        GuardViolation(
-                            raw_name,
-                            "file_too_large",
-                            f"file size {member.size} exceeds {limits.max_file_bytes} bytes (128 KiB)",
+                if content is not None and source_path is not None:
+                    return source_path
+                return content
+        finally:
+            if sink is not None:
+                sink.close()
+
+    compressed_stream = io.BytesIO(raw_archive)
+    gzip_stream = gzip.GzipFile(fileobj=compressed_stream, mode="rb")
+    bounded_stream = _BoundedGzipReader(gzip_stream, limits.max_decompressed_bytes)
+    parse_error: Exception | None = None
+    try:
+        try:
+            with tarfile.open(fileobj=bounded_stream, mode="r|") as tf:
+                for member in tf:
+                    raw_name = member.name.replace("\\", "/")
+                    if raw_name.startswith("./"):
+                        raw_name = raw_name[2:]
+                    raw_name = raw_name.rstrip("/")
+                    if member.size < 0:
+                        violations.append(GuardViolation(raw_name, "invalid_entry_size", "negative tar member size"))
+                        continue
+                    if not raw_name or raw_name == "." or member.isdir():
+                        continue
+                    if not member.isfile() or member.issparse():
+                        violations.append(
+                            GuardViolation(raw_name, "disallowed_entry_type", "only regular source or precompiled files are allowed")
                         )
-                    )
-                    continue
-                total_bytes += member.size
-                if total_bytes > limits.max_source_bytes:
-                    violations.append(
-                        GuardViolation(
-                            raw_name,
-                            "bundle_too_large",
-                            f"uncompressed source exceeds {limits.max_source_bytes} bytes",
+                        continue
+
+                    total_file_bytes += member.size
+                    over_total_limit = total_file_bytes > limits.max_source_bytes
+                    if over_total_limit and total_file_bytes - member.size <= limits.max_source_bytes:
+                        violations.append(
+                            GuardViolation(
+                                raw_name,
+                                "bundle_too_large",
+                                f"uncompressed file total exceeds {limits.max_source_bytes} bytes",
+                            )
                         )
-                    )
-                    break
-                if raw_name in files:
-                    violations.append(GuardViolation(raw_name, "duplicate_entry", "duplicate file path in archive"))
-                    continue
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    violations.append(GuardViolation(raw_name, "unreadable_entry", "failed to read archive entry"))
-                    continue
-                files[raw_name] = fobj.read()
-                if limits.max_files is not None and len(files) > limits.max_files:
-                    violations.append(
-                        GuardViolation("<archive>", "too_many_files", f"file count exceeds {limits.max_files}")
-                    )
-                    break
+
+                    path_violation = _safe_archive_path(raw_name)
+                    if path_violation is not None:
+                        violations.append(path_violation)
+                        consume_file(tf, member, keep_source=False, stage_relpath=None)
+                        continue
+                    if raw_name in seen_files:
+                        violations.append(GuardViolation(raw_name, "duplicate_entry", "duplicate file path in archive"))
+                        consume_file(tf, member, keep_source=False, stage_relpath=None)
+                        continue
+                    seen_files.add(raw_name)
+
+                    artifact_pair = _precompiled_source_path(raw_name)
+                    if artifact_pair is not None:
+                        if not precompiled:
+                            violations.append(
+                                GuardViolation(
+                                    raw_name,
+                                    "precompiled_mode_required",
+                                    "precompiled attachments require precompiled=true",
+                                )
+                            )
+                            consume_file(tf, member, keep_source=False, stage_relpath=None)
+                            continue
+                        if bundle_profile != BundleProfile.ADMIN:
+                            consume_file(tf, member, keep_source=False, stage_relpath=None)
+                            continue
+                        if not raw_name.startswith("lean/"):
+                            violations.append(
+                                GuardViolation(raw_name, "invalid_precompiled_path", "precompiled files must be under lean/")
+                            )
+                            consume_file(tf, member, keep_source=False, stage_relpath=None)
+                            continue
+                        source_path, suffix = artifact_pair
+                        if suffix == ".olean":
+                            olean_paths.add(source_path)
+                        elif suffix == ".olean.server":
+                            server_paths.add(source_path)
+                        else:
+                            private_paths.add(source_path)
+                        stage_relpath = raw_name if not over_total_limit else None
+                        consume_file(tf, member, keep_source=False, stage_relpath=stage_relpath)
+                        continue
+
+                    if not raw_name.endswith(".lean"):
+                        code = "disallowed_precompiled_artifact" if precompiled else "non_lean_file"
+                        message = (
+                            "only .lean, .olean, .olean.server, and .olean.private files are allowed"
+                            if precompiled
+                            else "only .lean files may be included"
+                        )
+                        violations.append(GuardViolation(raw_name, code, message))
+                        consume_file(tf, member, keep_source=False, stage_relpath=None)
+                        continue
+
+                    source_paths.add(raw_name)
+                    source_file_count += 1
+                    if limits.max_file_bytes is not None and member.size > limits.max_file_bytes:
+                        violations.append(
+                            GuardViolation(
+                                raw_name,
+                                "file_too_large",
+                                f"file size {member.size} exceeds {limits.max_file_bytes} bytes (128 KiB)",
+                            )
+                        )
+                        consume_file(tf, member, keep_source=False, stage_relpath=None)
+                        continue
+                    if over_total_limit:
+                        consume_file(tf, member, keep_source=False, stage_relpath=None)
+                        continue
+
+                    content = consume_file(tf, member, keep_source=True, stage_relpath=None)
+                    if content is not None:
+                        files[raw_name] = content
+                    if limits.max_files is not None and source_file_count > limits.max_files:
+                        if source_file_count == limits.max_files + 1:
+                            violations.append(
+                                GuardViolation("<archive>", "too_many_files", f"file count exceeds {limits.max_files}")
+                            )
+        except _DecompressedLimitExceeded:
+            raise
+        except (tarfile.TarError, OSError, EOFError, RecursionError, zlib.error) as exc:
+            parse_error = exc
+
+        # tarfile stops after the end-of-archive blocks. Drain all remaining gzip output so
+        # trailing tar bytes and concatenated gzip members count toward the same limit and CRC checks.
+        while bounded_stream.read(_ARCHIVE_READ_CHUNK_BYTES):
+            pass
+    except _DecompressedLimitExceeded:
+        if stage_root is not None:
+            shutil.rmtree(stage_root, ignore_errors=True)
+        return {}, [
+            GuardViolation(
+                "<archive>",
+                "decompressed_payload_too_large",
+                f"decompressed tar exceeds {limits.max_decompressed_bytes} bytes",
+            )
+        ]
     except (tarfile.TarError, OSError, EOFError, RecursionError, zlib.error) as exc:
-        return {}, [GuardViolation("<archive>", "invalid_targz", f"failed to read .tar.gz: {exc}")]
+        parse_error = parse_error or exc
+    finally:
+        gzip_stream.close()
+
+    if precompiled:
+        if not olean_paths and not server_paths and not private_paths:
+            violations.append(
+                GuardViolation("<archive>", "missing_precompiled_artifacts", "precompiled mode requires .olean attachments")
+            )
+        for relpath in sorted(source_paths - olean_paths):
+            violations.append(
+                GuardViolation(relpath, "missing_olean", "precompiled source is missing its matching .olean file")
+            )
+        for relpath in sorted(olean_paths - source_paths):
+            violations.append(
+                GuardViolation(relpath, "orphan_olean", ".olean attachment has no matching .lean source")
+            )
+        for relpath in sorted((server_paths | private_paths) - source_paths):
+            violations.append(
+                GuardViolation(relpath, "orphan_split_artifact", "split attachment has no matching .lean source")
+            )
+        for relpath in sorted(server_paths ^ private_paths):
+            violations.append(
+                GuardViolation(relpath, "incomplete_split_pair", ".olean.server and .olean.private must be provided together")
+            )
+
+    if stage_root is not None:
+        try:
+            if parse_error is None and not violations and precompiled and resolved_artifact_root is not None:
+                for relpath, staged_path in staged_artifacts.items():
+                    target = resolved_artifact_root / relpath.removeprefix("lean/")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.parent.resolve().is_relative_to(resolved_artifact_root):
+                        violations.append(
+                            GuardViolation(relpath, "unsafe_artifact_root", "artifact path escapes artifact_root")
+                        )
+                        break
+                    if not target.resolve(strict=False).is_relative_to(resolved_artifact_root):
+                        violations.append(
+                            GuardViolation(relpath, "unsafe_artifact_root", "artifact path escapes artifact_root")
+                        )
+                        break
+                    os.replace(staged_path, target)
+        except OSError as exc:
+            violations.append(GuardViolation("<archive>", "artifact_write_failed", f"failed to publish artifacts: {exc}"))
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+
+    if parse_error is not None:
+        return {}, [GuardViolation("<archive>", "invalid_targz", f"failed to read .tar.gz: {parse_error}")]
 
     if not files and not violations:
         violations.append(GuardViolation("<archive>", "empty_archive", "archive contains no .lean files"))
+
     return files, violations
 
 
-def scan_lean_file(relpath: str, blob: bytes) -> tuple[list[str], list[GuardViolation]]:
-    """Scan one .lean file for encoding, formatting, forbidden tokens, and top-level imports."""
+def scan_lean_file(relpath: str, blob: bytes | bytearray | Path) -> tuple[list[str], list[GuardViolation]]:
+    """Audit the complete UTF-8 source using bounded decoded windows."""
     violations: list[GuardViolation] = []
-    if b"\x00" in blob:
-        return [], [GuardViolation(relpath, "nul_byte", "NUL byte found in source")]
-    if blob.startswith(b"\xef\xbb\xbf"):
-        violations.append(GuardViolation(relpath, "utf8_bom", "UTF-8 BOM is forbidden"))
-    try:
-        text = blob.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        return [], [GuardViolation(relpath, "invalid_utf8", f"not valid UTF-8: {exc}")]
+    invisible_re = re.compile("[" + "".join(BIDI_OR_INVISIBLE) + "]")
+    with LeanSource(blob) as source:
+        facts = source.inspect(invisible_re)
+        if facts.nul:
+            return [], [GuardViolation(relpath, "nul_byte", "NUL byte found in source")]
+        if facts.invalid_utf8 is not None:
+            return [], [GuardViolation(relpath, "invalid_utf8", f"not valid UTF-8: {facts.invalid_utf8}")]
+        if facts.bom:
+            violations.append(GuardViolation(relpath, "utf8_bom", "UTF-8 BOM is forbidden"))
+        if facts.cr:
+            violations.append(GuardViolation(relpath, "crlf_line_ending", "CRLF (\\r) is forbidden; use LF only"))
+        if facts.invisible:
+            violations.append(GuardViolation(relpath, "invisible_char", "bidi or invisible character detected"))
+        if facts.double_quote:
+            violations.append(GuardViolation(relpath, "double_quote", "double quote '\"' is forbidden"))
+        if facts.guillemet:
+            violations.append(GuardViolation(relpath, "guillemet", "guillemet quotes «» are forbidden"))
 
-    if "\r" in text:
-        violations.append(GuardViolation(relpath, "crlf_line_ending", "CRLF (\\r) is forbidden; use LF only"))
-    if any(ch in BIDI_OR_INVISIBLE for ch in text):
-        violations.append(GuardViolation(relpath, "invisible_char", "bidi or invisible character detected"))
-    if '"' in text:
-        violations.append(GuardViolation(relpath, "double_quote", "double quote '\"' is forbidden"))
-    if "«" in text or "»" in text:
-        violations.append(GuardViolation(relpath, "guillemet", "guillemet quotes «» are forbidden"))
+        cursor = Cursor(source.text)
+        imports: list[str] = []
+        seen_imports: set[str] = set()
+        body = Position(0)
+        module_header = False
+        for _number, first, last, following in line_spans(cursor):
+            kind, module = parse_import_line(cursor, first, last, IMPORT_LINE_RE, strict=True)
+            if kind == "empty":
+                continue
+            if kind == "module" and not module_header and not imports:
+                module_header = True
+                body = following
+            elif kind == "import":
+                if module not in seen_imports:
+                    seen_imports.add(module)
+                    imports.append(module)
+                body = following
+            else:
+                body = first
+                break
 
-    # Parse imports strictly from top of file (allowing leading blank lines only).
-    lines = text.split("\n")
-    imports: list[str] = []
-    seen_imports: set[str] = set()
-    body_start_idx = 0
-    for idx, line in enumerate(lines):
-        if line == "":
-            continue
-        m = IMPORT_LINE_RE.match(line)
-        if m:
-            mod = m.group(1)
-            if mod not in seen_imports:
-                seen_imports.add(mod)
-                imports.append(mod)
-            body_start_idx = idx + 1
-            continue
-        body_start_idx = idx
-        break
+        for pattern, code, message in (
+            (ANY_IMPORT_WORD_RE, "body_import", "'import' word is forbidden outside top import header"),
+            (FORBIDDEN_WORDS_RE, "forbidden_token", ""),
+            (TIGHT_PERCENT_RE, "tight_percent", "operator '%' must be surrounded by spaces"),
+        ):
+            cursor = Cursor(source.text, body)
+            match = cursor.search(pattern)
+            if match is not None:
+                if code == "forbidden_token":
+                    message = f"forbidden identifier/keyword: {match.group(0)!r}"
+                violations.append(GuardViolation(relpath, code, message, line=cursor.line))
 
-    body_text = "\n".join(lines[body_start_idx:])
-    m_imp = ANY_IMPORT_WORD_RE.search(body_text)
-    if m_imp:
-        line_no = body_start_idx + body_text[: m_imp.start()].count("\n") + 1
-        violations.append(
-            GuardViolation(relpath, "body_import", "'import' word is forbidden outside top import header", line=line_no)
-        )
-
-    m_forb = FORBIDDEN_WORDS_RE.search(body_text)
-    if m_forb:
-        line_no = body_start_idx + body_text[: m_forb.start()].count("\n") + 1
-        violations.append(
-            GuardViolation(
-                relpath, "forbidden_token", f"forbidden identifier/keyword: {m_forb.group(0)!r}", line=line_no
-            )
-        )
-
-    m_pct = TIGHT_PERCENT_RE.search(body_text)
-    if m_pct:
-        line_no = body_start_idx + body_text[: m_pct.start()].count("\n") + 1
-        violations.append(
-            GuardViolation(relpath, "tight_percent", "operator '%' must be surrounded by spaces", line=line_no)
-        )
-
-    m_hash = HASH_CMD_RE.search(body_text)
-    if m_hash:
-        line_no = body_start_idx + body_text[: m_hash.start()].count("\n") + 1
-        violations.append(GuardViolation(relpath, "hash_command", "# commands are forbidden", line=line_no))
-
-    m_add = LEADING_ADD_RE.search(body_text)
-    if m_add:
-        line_no = body_start_idx + body_text[: m_add.start()].count("\n") + 1
-        violations.append(
-            GuardViolation(relpath, "leading_add_ident", "line-leading 'add_*' identifier is forbidden", line=line_no)
-        )
-
-    max_hb_count = 0
-    for m_opt in SET_OPTION_LINE_RE.finditer(body_text):
-        line_str = m_opt.group(0)
-        line_no = body_start_idx + body_text[: m_opt.start()].count("\n") + 1
-        m_allowed = ALLOWED_SET_OPTION_RE.match(line_str)
-        if not m_allowed:
-            violations.append(
-                GuardViolation(
-                    relpath, "disallowed_set_option", f"disallowed set_option: {line_str.strip()!r}", line=line_no
+        hash_line = None
+        add_line = None
+        option_violations: list[GuardViolation] = []
+        max_hb_count = 0
+        cursor = Cursor(source.text, body)
+        for first, token in leading_lines(cursor):
+            prefix = cursor.peek(32)
+            if hash_line is None and re.match(r"#[A-Za-z_]", prefix):
+                hash_line = first.line
+            if add_line is None and re.match(r"add_\w", prefix):
+                add_line = first.line
+            if not re.match(r"set_option\b", prefix):
+                continue
+            cursor.search(LF_RE)
+            last = cursor.mark()
+            option_cursor = Cursor(source.text, token, last)
+            option = match_option(option_cursor, tuple(SET_OPTION_BOUNDS))
+            if option is not None:
+                option_cursor.skip(SPACE_RE)
+            if option is None or option_cursor.byte != last.byte:
+                line_text = cursor.excerpt(token, last).rstrip()
+                option_violations.append(
+                    GuardViolation(
+                        relpath, "disallowed_set_option", f"disallowed set_option: {line_text!r}", line=first.line
+                    )
                 )
-            )
-            continue
-        opt_name = m_allowed.group(1)
-        opt_val = int(m_allowed.group(2))
-        lo, hi = SET_OPTION_BOUNDS[opt_name]
-        if opt_val < lo or opt_val > hi:
-            violations.append(
-                GuardViolation(
-                    relpath,
-                    "set_option_out_of_range",
-                    f"set_option {opt_name} {opt_val} in is out of allowed range [{lo}, {hi}]",
-                    line=line_no,
+                continue
+            lo, hi = SET_OPTION_BOUNDS[option.name]
+            if option.value is None or not lo <= option.value <= hi:
+                option_violations.append(
+                    GuardViolation(
+                        relpath,
+                        "set_option_out_of_range",
+                        f"set_option {option.name} {option.display} in is out of allowed range [{lo}, {hi}]",
+                        line=first.line,
+                    )
                 )
+            if option.name == "maxHeartbeats":
+                max_hb_count += 1
+        if hash_line is not None:
+            violations.append(GuardViolation(relpath, "hash_command", "# commands are forbidden", line=hash_line))
+        if add_line is not None:
+            violations.append(
+                GuardViolation(relpath, "leading_add_ident", "line-leading 'add_*' identifier is forbidden", line=add_line)
             )
-        if opt_name == "maxHeartbeats":
-            max_hb_count += 1
-
-    if len(blob) <= MAX_SINGLE_FILE_BYTES and max_hb_count > MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE:
-        violations.append(
-            GuardViolation(
-                relpath,
-                "too_many_max_heartbeats_options",
-                f"file contains {max_hb_count} set_option maxHeartbeats lines (max {MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE})",
-            )
-        )
-
-    if ("interval_cases" in body_text or "fin_cases" in body_text) and "decide" in body_text:
-        stripped_body = strip_lean_comments(body_text)
-        m_bomb = TACTIC_BOMB_RE.search(stripped_body)
-        if m_bomb:
-            line_no = body_start_idx + stripped_body[: m_bomb.start()].count("\n") + 1
+        violations.extend(option_violations)
+        if facts.size <= MAX_SINGLE_FILE_BYTES and max_hb_count > MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE:
             violations.append(
                 GuardViolation(
                     relpath,
-                    "tactic_bomb",
-                    "disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' (without +kernel): "
-                    "filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'",
-                    line=line_no,
+                    "too_many_max_heartbeats_options",
+                    f"file contains {max_hb_count} set_option maxHeartbeats lines (max {MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE})",
                 )
             )
 
-    for m_attr in ATTRIBUTE_TOKEN_RE.finditer(body_text):
-        inner = m_attr.group(1).strip()
-        if inner not in ("simp", "local simp"):
-            line_no = body_start_idx + body_text[: m_attr.start()].count("\n") + 1
-            violations.append(
-                GuardViolation(
-                    relpath,
-                    "disallowed_attribute",
-                    f"only @[simp] / @[local simp] allowed, got @[{inner}]",
-                    line=line_no,
+        has_cases = Cursor(source.text, body).search(re.compile(r"interval_cases|fin_cases")) is not None
+        has_decide = Cursor(source.text, body).search(re.compile(r"decide")) is not None
+        if has_cases and has_decide:
+            with temporary_text(blob) as stripped:
+                strip_comments(source.text, stripped, body)
+                line = tactic_bomb_line(stripped, Position(0, body.line))
+            if line is not None:
+                violations.append(
+                    GuardViolation(
+                        relpath,
+                        "tactic_bomb",
+                        "disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' (without +kernel): "
+                        "filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'",
+                        line=line,
+                    )
                 )
-            )
 
+        cursor = Cursor(source.text, body)
+        while cursor.search(ATTRIBUTE_OPEN_RE) is not None:
+            first = cursor.mark()
+            cursor.advance(2)
+            inner_start = cursor.mark()
+            if cursor.search(ATTRIBUTE_END_RE) is None:
+                break
+            inner_end = cursor.mark()
+            cursor.advance(1)
+            following = cursor.mark()
+            inner_cursor = Cursor(source.text, inner_start, inner_end)
+            inner_cursor.skip(SPACE_RE)
+            display_start = inner_cursor.mark()
+            allowed = inner_cursor.literal("simp") or inner_cursor.literal("local simp")
+            inner_cursor.skip(SPACE_RE)
+            if not allowed or inner_cursor.byte != inner_end.byte:
+                inner = cursor.excerpt(display_start, inner_end).rstrip()
+                violations.append(
+                    GuardViolation(
+                        relpath,
+                        "disallowed_attribute",
+                        f"only @[simp] / @[local simp] allowed, got @[{inner}]",
+                        line=first.line,
+                    )
+                )
+            cursor.restore(following)
     return imports, violations
+
+
+def parse_imports_path(path: Path) -> list[str]:
+    """Read a trusted module's header with bounded buffers, stopping before its body."""
+    with path.open("r", encoding="utf-8", newline="") as stream:
+        return read_header_imports(stream)
 
 
 def parse_imports_fast(text: str) -> list[str]:
     """Extract top-level import module names from an already-trusted main-branch .lean file."""
     imports: list[str] = []
+    module_header = False
     for line in text.splitlines():
         s = line.strip()
         if not s:
             continue
+        if s == "module" and not module_header and not imports:
+            module_header = True
+            continue
         m = IMPORT_LINE_RE.match(s)
         if m:
             imports.append(m.group(1))
-        elif s.startswith("import "):
-            parts = s.split()
+        elif s.startswith(("import ", "public import ")):
+            parts = s.removeprefix("public ").split()
             if len(parts) >= 2:
                 imports.append(parts[1])
         else:
@@ -666,9 +950,16 @@ def validate_bundle(
     expected_entry_file: str | None,
     main_community_graph: dict[str, list[str]],
     bundle_profile: BundleProfile = BundleProfile.STANDARD,
+    precompiled: bool = False,
+    source_root: Path | None = None,
 ) -> GuardResult:
     """Run complete Master-side Policy v4 validation and compute submission_dag + external_dag."""
-    files, violations = extract_and_validate_tar_gz(raw_archive, bundle_profile=bundle_profile)
+    files, violations = extract_and_validate_tar_gz(
+        raw_archive,
+        bundle_profile=bundle_profile,
+        precompiled=precompiled,
+        source_root=source_root,
+    )
     if violations:
         return GuardResult(ok=False, violations=violations)
 
@@ -732,7 +1023,8 @@ def validate_bundle(
     # Scan each .lean file
     raw_imports: dict[str, list[str]] = {}
     for mod, relpath in sorted(module_to_path.items()):
-        imps, file_viols = scan_lean_file(relpath, files[relpath])
+        source = files[relpath]
+        imps, file_viols = scan_lean_file(relpath, source)
         violations.extend(file_viols)
         raw_imports[mod] = imps
 

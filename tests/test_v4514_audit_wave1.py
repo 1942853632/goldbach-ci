@@ -207,10 +207,19 @@ async def test_open_and_merge_pr_ignores_branch_delete_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_source", "expected_status"),
+    [
+        (None, "archived"),
+        (b"x" * (1024 * 1024 - 2) + b"sorry", "archived"),
+        (b"different source", "conflict"),
+    ],
+)
 async def test_merge_batch_treats_byte_identical_already_merged_files_as_archived(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    existing_source: bytes | None, expected_status: str,
 ) -> None:
-    """If a previous batch merged cleanly before DB update, retrying identical files must archive, not conflict."""
+    """Stream existing sources, preserving identical retries and replaceable sorry stubs."""
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
@@ -224,7 +233,7 @@ async def test_merge_batch_treats_byte_identical_already_merged_files_as_archive
     subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=seed, check=True, capture_output=True)
     target = seed / rel
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content.encode("utf-8"))
+    target.write_bytes(content.encode("utf-8") if existing_source is None else existing_source)
     subprocess.run(["git", "add", rel], cwd=seed, check=True, capture_output=True)
     env = {
         **os.environ,
@@ -259,11 +268,20 @@ async def test_merge_batch_treats_byte_identical_already_merged_files_as_archive
         "submitter": "alice",
         "bundle_profile": "standard",
     }
+    original_read_bytes = Path.read_bytes
+
+    def read_without_lean(self: Path) -> bytes:
+        if self.suffix == ".lean":
+            raise AssertionError("existing sources must be read in bounded chunks")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_without_lean)
     outcomes = await repo.merge_batch([(job, bundle)])
     assert len(outcomes) == 1
-    assert outcomes[0]["status"] == "archived", outcomes[0]
+    assert outcomes[0]["status"] == expected_status, outcomes[0]
     assert outcomes[0]["job_id"] == "job_already_merged"
-    assert outcomes[0]["commit_sha"]
+    if expected_status == "archived":
+        assert outcomes[0]["commit_sha"]
 
 
 # ── P1-1: Exact O(1) Leck record export by record_key ─────────────────

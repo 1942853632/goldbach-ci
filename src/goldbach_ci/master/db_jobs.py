@@ -67,6 +67,7 @@ class JobsMixin:
         uses_grh: bool | None = None,
         compile_profile: str | None = None,
         bundle_profile: BundleProfile = BundleProfile.STANDARD,
+        precompiled: bool = False,
         extra_compile_timeout_s: int = 0,
         extra_replay_timeout_s: int = 0,
         timeout_boost_reason: str = "",
@@ -88,7 +89,7 @@ class JobsMixin:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    job_id, task_id, kind, tier, uses_grh, priority, compile_profile, bundle_profile,
+                    job_id, task_id, kind, tier, uses_grh, priority, compile_profile, bundle_profile, precompiled,
                     extra_compile_timeout_s, extra_replay_timeout_s, timeout_boost_reason,
                     module, entry_file,
                     frozen_statement, statement_sha256, statement_imports_json,
@@ -98,7 +99,7 @@ class JobsMixin:
                     bundle_key, bundle_sha256, file_count, target_main_sha, parse_ms, guard_ms,
                     status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?,
                     ?, ?, ?,
@@ -118,6 +119,7 @@ class JobsMixin:
                     eff_priority,
                     compile_profile,
                     bundle_profile.value,
+                    1 if precompiled else 0,
                     extra_c,
                     extra_r,
                     boost_reason,
@@ -380,6 +382,7 @@ class JobsMixin:
         max_concurrent_priority_global: int = 0,
         max_concurrent_priority_per_submitter: int = 0,
         supports_bundle_profiles: bool = False,
+        supports_precompiled: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
@@ -417,15 +420,19 @@ class JobsMixin:
                     (tier,),
                 ).fetchall()
             else:
+                capability_filter = (
+                    "AND (? OR ? OR bundle_profile = 'standard') "
+                    "AND (? OR (bundle_profile NOT IN ('publish', 'admin') AND precompiled = 0)) "
+                )
                 candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
                     "AND (? OR kind != 'check_statement') "
-                    "AND (? OR bundle_profile = 'standard') "
-                    "ORDER BY CASE "
+                    + capability_filter
+                    + "ORDER BY CASE "
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
                     "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
-                    (tier, can_run_stmt, supports_bundle_profiles),
+                    (tier, can_run_stmt, supports_bundle_profiles, supports_precompiled, supports_precompiled),
                 ).fetchall()
             if not candidates:
                 return None
@@ -539,15 +546,17 @@ class JobsMixin:
                         prio_filter = f"(kind != 'check_statement' AND priority > 0 {unthrottled_clause})"
                     prio_fallback = self._conn.execute(
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND {prio_filter} "
-                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
-                        tuple(excl_params),
+                        + capability_filter
+                        + "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        (*excl_params, supports_bundle_profiles, supports_precompiled, supports_precompiled),
                     ).fetchall()
                     row = _pick_candidate(prio_fallback)
                 elif can_run_stmt:
                     stmt_fallback = self._conn.execute(
                         "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'check_statement' "
-                        "ORDER BY priority DESC, created_at ASC LIMIT 64",
-                        (tier,),
+                        + capability_filter
+                        + "ORDER BY priority DESC, created_at ASC LIMIT 64",
+                        (tier, supports_bundle_profiles, supports_precompiled, supports_precompiled),
                     ).fetchall()
                     row = _pick_candidate(stmt_fallback)
 
@@ -555,8 +564,9 @@ class JobsMixin:
                 if row is None:
                     fallback_candidates = self._conn.execute(
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND priority = 0 {stmt_clause}"
-                        "ORDER BY created_at ASC LIMIT 64",
-                        (tier,),
+                        + capability_filter
+                        + "ORDER BY created_at ASC LIMIT 64",
+                        (tier, supports_bundle_profiles, supports_precompiled, supports_precompiled),
                     ).fetchall()
                     row = _pick_candidate(fallback_candidates)
             if row is None:

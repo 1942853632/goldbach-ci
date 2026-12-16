@@ -905,6 +905,9 @@ async def test_upload_cache_grants_retries_and_only_unpins_after_confirmed(tmp_p
             if self.status_code >= 400:
                 raise RuntimeError(f"HTTP {self.status_code}")
 
+        def json(self) -> dict:
+            return {"failed": []}
+
     class _FakeExtClient:
         async def __aenter__(self):
             return self

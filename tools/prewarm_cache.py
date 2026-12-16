@@ -18,6 +18,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -31,7 +32,14 @@ import psutil
 from goldbach_ci.master.scheduler import MasterRuntime
 from goldbach_ci.master.storage import build_storage
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig
-from goldbach_ci.shared.hashing import compute_cache_key, sha256_and_md5_b64_file, sha256_bytes
+from goldbach_ci.shared.hashing import (
+    OLEAN_SPLIT_MAX_WIRE_BYTES,
+    compute_cache_key,
+    decode_olean_file,
+    sha256_and_md5_b64_file,
+    sha256_bytes,
+    sha256_file,
+)
 from goldbach_ci.shared.policy import parse_imports_fast, relpath_from_module
 from goldbach_ci.shared.protocol import ArtifactKind
 from goldbach_ci.worker.cache import SharedLocalCache
@@ -152,6 +160,7 @@ def register_olean_in_db(
     storage_key: str,
     size_bytes: int,
     sha256: str,
+    compression: str = "",
 ) -> None:
     con = sqlite3.connect(str(db_path), timeout=30.0, isolation_level="IMMEDIATE")
     try:
@@ -161,15 +170,17 @@ def register_olean_in_db(
         con.execute(
             """
             INSERT INTO cache_objects (
-                cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, status, created_at
-            ) VALUES (?, 'olean', ?, '', ?, ?, ?, 'available', ?)
+                cache_key, kind, module, base_snapshot_id, storage_key, size_bytes, sha256, compression, status, created_at
+            ) VALUES (?, 'olean', ?, '', ?, ?, ?, ?, 'available', ?)
             ON CONFLICT(cache_key, kind) DO UPDATE SET
                 storage_key = excluded.storage_key,
                 size_bytes = excluded.size_bytes,
                 sha256 = excluded.sha256,
+                compression = excluded.compression,
                 status = 'available'
+            WHERE cache_objects.status != 'available'
             """,
-            (cache_key, module, storage_key, size_bytes, sha256, utc_iso()),
+            (cache_key, module, storage_key, size_bytes, sha256, compression, utc_iso()),
         )
         con.commit()
     except Exception:
@@ -478,7 +489,11 @@ async def main() -> None:
                     rel = relpath_from_module(d).removeprefix("lean/")
                     dst = out_root / Path(rel).with_suffix(".olean")
                     _ensure_dir_777(dst.parent)
-                    cache.link_or_copy(hit, dst)
+                    try:
+                        cache.link_or_copy(hit, dst)
+                    except OSError:
+                        missing_local.append((d, d_ck))
+                        continue
                     linked_deps.add(d)
                 else:
                     missing_local.append((d, d_ck))
@@ -491,33 +506,51 @@ async def main() -> None:
             rows = {}
             for d, d_ck in missing_local:
                 r = con.execute(
-                    "SELECT storage_key, sha256, size_bytes FROM cache_objects WHERE cache_key=? AND kind='olean' AND status='available'",
+                    "SELECT storage_key, sha256, size_bytes, compression FROM cache_objects WHERE cache_key=? AND kind='olean' AND status='available'",
                     (d_ck,),
                 ).fetchone()
                 if r:
-                    rows[d] = (d_ck, r[0], r[1] or "", r[2] or 0)
+                    rows[d] = (d_ck, r[0], r[1] or "", r[2] or 0, r[3] or "")
         finally:
             con.close()
 
         if len(rows) != len(missing_local):
             return False
 
-        for d, (d_ck, skey, exp_sha, sz) in rows.items():
+        for d, (d_ck, skey, exp_sha, sz, compression) in rows.items():
             grant = storage.presign_get(
-                skey, cache_key=d_ck, kind=ArtifactKind.OLEAN, size_bytes=sz, sha256=exp_sha, ttl_s=600
+                skey, cache_key=d_ck, kind=ArtifactKind.OLEAN, size_bytes=sz, sha256=exp_sha,
+                compression=compression, ttl_s=600,
             )
-            resp = await client.get(grant.url)
-            resp.raise_for_status()
-            data = resp.content
-            if exp_sha and sha256_bytes(data) != exp_sha:
-                return False
-            stored = await asyncio.to_thread(cache.put_bytes, ArtifactKind.OLEAN, d_ck, data)
-            async with link_lock:
-                rel = relpath_from_module(d).removeprefix("lean/")
-                dst = out_root / Path(rel).with_suffix(".olean")
-                _ensure_dir_777(dst.parent)
-                cache.link_or_copy(stored, dst)
-                linked_deps.add(d)
+            with tempfile.TemporaryDirectory(dir=work_base, prefix=".prewarm-download-") as temp:
+                wire = Path(temp) / "payload"
+                downloaded = Path(temp) / "module.olean"
+                size = 0
+                async with client.stream("GET", grant.url) as resp:
+                    resp.raise_for_status()
+                    with wire.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                            size += len(chunk)
+                            if size > OLEAN_SPLIT_MAX_WIRE_BYTES:
+                                raise ValueError("prewarm cache wire size limit exceeded")
+                            await asyncio.to_thread(fh.write, chunk)
+                if (sz and size != sz) or (exp_sha and await asyncio.to_thread(sha256_file, wire) != exp_sha):
+                    return False
+                primary_size, primary_sha = await asyncio.to_thread(
+                    decode_olean_file, wire, downloaded, compression=compression,
+                    expect_zstd=skey.endswith(".zst"),
+                )
+                stored = await asyncio.to_thread(cache.put_from_file, ArtifactKind.OLEAN, d_ck, downloaded)
+                await asyncio.to_thread(cache.put_olean_sha256, d_ck, primary_sha, primary_size)
+                async with link_lock:
+                    rel = relpath_from_module(d).removeprefix("lean/")
+                    dst = out_root / Path(rel).with_suffix(".olean")
+                    _ensure_dir_777(dst.parent)
+                    try:
+                        cache.link_or_copy(stored, dst)
+                    except OSError:
+                        cache.link_or_copy(downloaded, dst)
+                    linked_deps.add(d)
         return True
 
     def _append_log(rec: dict) -> None:
@@ -603,7 +636,8 @@ async def main() -> None:
             os.chmod(src_file, 0o644)
         except OSError:
             pass
-        olean_file.unlink(missing_ok=True)
+        for suffix in ("", ".server", ".private", ".split"):
+            Path(str(olean_file) + suffix).unlink(missing_ok=True)
 
         timeout_s = compute_module_timeout(mod_size[mod], args.module_timeout)
         mem_max_mb = max(4096, int(args.mem_max_mb))
@@ -707,48 +741,59 @@ async def main() -> None:
             src_file.unlink(missing_ok=True)
             return False
 
+        cache.pin_pending_upload(ckey, ArtifactKind.OLEAN)
         stored_path = await asyncio.to_thread(cache.put_from_file, ArtifactKind.OLEAN, ckey, olean_file)
-        olean_size = stored_path.stat().st_size
-        sha_hex, md5_b64 = await asyncio.to_thread(sha256_and_md5_b64_file, stored_path)
-        skey = MasterRuntime.cache_storage_key(ArtifactKind.OLEAN, ckey, mod)
-        put_grant = storage.presign_put(
-            skey,
-            cache_key=ckey,
-            kind=ArtifactKind.OLEAN,
-            size_bytes=olean_size,
-            sha256=sha_hex,
-            md5_b64=md5_b64,
-            ttl_s=1800,
-        )
+        primary_size = stored_path.stat().st_size
+        primary_sha, primary_md5 = await asyncio.to_thread(sha256_and_md5_b64_file, stored_path)
+        await asyncio.to_thread(cache.put_olean_sha256, ckey, primary_sha, primary_size, md5_b64=primary_md5)
+        with tempfile.TemporaryDirectory(dir=work_base, prefix=".prewarm-upload-") as temp:
+            upload_path, olean_size, sha_hex, md5_b64, compression = await asyncio.to_thread(
+                cache.stage_olean_for_upload, stored_path, ckey, Path(temp), level=wcfg.olean_zstd_level
+            )
+            skey = MasterRuntime.cache_storage_key(ArtifactKind.OLEAN, ckey, mod, compression=compression)
+            # Prewarm has no leased upload grant. A digest-qualified key avoids racing a leased PUT.
+            skey = f"{skey}.prewarm-{sha_hex}"
+            put_grant = storage.presign_put(
+                skey,
+                cache_key=ckey,
+                kind=ArtifactKind.OLEAN,
+                size_bytes=olean_size,
+                sha256=sha_hex,
+                md5_b64=md5_b64,
+                compression=compression,
+                ttl_s=1800,
+            )
 
-        async def _stream(p: Path):
-            def _rd(fh):
-                return fh.read(1024 * 1024)
+            async def _stream(p: Path):
+                def _rd(fh):
+                    return fh.read(1024 * 1024)
 
-            with p.open("rb") as fh:
-                while True:
-                    chunk = await asyncio.to_thread(_rd, fh)
-                    if not chunk:
-                        break
-                    yield chunk
+                with p.open("rb") as fh:
+                    while True:
+                        chunk = await asyncio.to_thread(_rd, fh)
+                        if not chunk:
+                            break
+                        yield chunk
 
-        headers = {**put_grant.headers, "Content-Length": str(olean_size)}
-        resp = await client.put(put_grant.url, content=_stream(stored_path), headers=headers)
-        resp.raise_for_status()
+            headers = {**put_grant.headers, "Content-Length": str(olean_size)}
+            resp = await client.put(put_grant.url, content=_stream(upload_path), headers=headers)
+            resp.raise_for_status()
 
-        await asyncio.to_thread(
-            register_olean_in_db,
-            db_path,
-            cache_key=ckey,
-            module=mod,
-            storage_key=skey,
-            size_bytes=olean_size,
-            sha256=sha_hex,
-        )
+            await asyncio.to_thread(
+                register_olean_in_db,
+                db_path,
+                cache_key=ckey,
+                module=mod,
+                storage_key=skey,
+                size_bytes=olean_size,
+                sha256=sha_hex,
+                compression=compression,
+            )
 
         async with link_lock:
             cache.link_or_copy(stored_path, olean_file)
             linked_deps.add(mod)
+        cache.unpin_pending_upload(ckey, ArtifactKind.OLEAN)
 
         src_file.unlink(missing_ok=True)
         _clear_failed(ckey)

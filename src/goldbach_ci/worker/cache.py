@@ -12,7 +12,15 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..shared.hashing import sha256_file
+from ..shared.hashing import (
+    OLEAN_SPLIT_COMPRESSION,
+    OleanPartDigest,
+    compress_file_zstd,
+    olean_part_paths,
+    pack_olean_bundle,
+    sha256_and_md5_b64_file,
+    sha256_file,
+)
 from ..shared.protocol import ArtifactKind
 
 try:
@@ -107,6 +115,21 @@ class SharedLocalCache:
         return self.root / f"{cache_key}.bin"
 
     def get(self, kind: ArtifactKind, cache_key: str, *, expected_sha256: str | None = None) -> Path | None:
+        if kind == ArtifactKind.OLEAN:
+            with self._prune_lock(blocking=True):
+                p = self.path_for(kind, cache_key)
+                if not self._olean_complete(p):
+                    return None
+                if expected_sha256 and sha256_file(p) != expected_sha256:
+                    self._remove_olean(p)
+                    self.olean_hash_path(cache_key).unlink(missing_ok=True)
+                    return None
+                for part in olean_part_paths(p):
+                    try:
+                        os.utime(part, None)
+                    except OSError:
+                        pass
+                return p
         p = self.path_for(kind, cache_key)
         if not p.is_file() or p.is_symlink():
             return None
@@ -121,6 +144,21 @@ class SharedLocalCache:
 
     def put_from_file(self, kind: ArtifactKind, cache_key: str, src: Path) -> Path:
         dst = self.path_for(kind, cache_key)
+        if kind == ArtifactKind.OLEAN:
+            with self._prune_lock(blocking=True):
+                parts = olean_part_paths(src)
+                if self._olean_complete(dst):
+                    if len(parts) == 3 and len(olean_part_paths(dst)) == 1:
+                        if sha256_file(src) != sha256_file(dst):
+                            raise OSError("split upgrade primary differs from existing cache entry")
+                    else:
+                        return dst
+                self.olean_hash_path(cache_key).unlink(missing_ok=True)
+                self._publish_olean_locked(src, dst)
+                return dst
+        return self._put_single_from_file(src, dst)
+
+    def _put_single_from_file(self, src: Path, dst: Path) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_file():
             return dst
@@ -163,6 +201,11 @@ class SharedLocalCache:
         return dst
 
     def put_bytes(self, kind: ArtifactKind, cache_key: str, data: bytes) -> Path:
+        if kind == ArtifactKind.OLEAN:
+            with tempfile.TemporaryDirectory(dir=self.root, prefix=".olean-bytes-") as temp:
+                src = Path(temp) / "module.olean"
+                src.write_bytes(data)
+                return self.put_from_file(kind, cache_key, src)
         dst = self.path_for(kind, cache_key)
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_file():
@@ -185,6 +228,10 @@ class SharedLocalCache:
         return dst
 
     def link_or_copy(self, src: Path, dst: Path) -> None:
+        if src.suffix == ".olean" or dst.suffix == ".olean":
+            with self._prune_lock(blocking=True):
+                self._publish_olean_locked(src, dst)
+            return
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists() or dst.is_symlink():
             dst.unlink()
@@ -192,6 +239,77 @@ class SharedLocalCache:
             os.link(src, dst)
         except OSError:
             shutil.copyfile(src, dst)
+
+    @staticmethod
+    def _olean_complete(path: Path) -> bool:
+        try:
+            olean_part_paths(path)
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
+    def _remove_olean(path: Path) -> None:
+        # Withdraw the primary before removing anything that an importer needs.
+        for suffix in ("", ".server", ".private", ".split"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
+
+    def _publish_olean_locked(self, src: Path, dst: Path) -> None:
+        parts = olean_part_paths(src)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".olean-publish-") as temp:
+            staged = Path(temp) / "module.olean"
+            suffixes = ("", ".server", ".private")[:len(parts)]
+            for part, suffix in zip(parts, suffixes, strict=True):
+                staged_part = Path(str(staged) + suffix)
+                try:
+                    os.link(part, staged_part)
+                except OSError:
+                    shutil.copyfile(part, staged_part)
+                if os.name == "posix":
+                    try:
+                        if hasattr(os, "geteuid") and os.geteuid() == 0:
+                            os.chown(staged_part, 0, 0)
+                    except OSError:
+                        pass
+                    if staged_part.stat().st_mode & 0o222:
+                        os.chmod(staged_part, 0o444)
+            self._remove_olean(dst)
+            try:
+                if len(parts) == 3:
+                    # A persistent marker prevents two missing companions from looking like a legacy hit.
+                    Path(str(dst) + ".split").write_bytes(b"1\n")
+                    for suffix in suffixes[1:]:
+                        os.replace(Path(str(staged) + suffix), Path(str(dst) + suffix))
+                os.replace(staged, dst)
+            except BaseException:
+                self._remove_olean(dst)
+                raise
+
+    def stage_olean_for_upload(
+        self,
+        cached_path: Path,
+        cache_key: str,
+        upload_dir: Path,
+        *,
+        level: int = 0,
+    ) -> tuple[Path, int, str, str | None, str]:
+        """Snapshot one complete cache entry and return wire path, size, digests and format."""
+        with self._prune_lock(blocking=True):
+            parts = olean_part_paths(cached_path)
+            if len(parts) == 3:
+                dst = upload_dir / f"{cache_key}.olean.split"
+                size, sha, md5 = pack_olean_bundle(cached_path, dst)
+                return dst, size, sha, md5, OLEAN_SPLIT_COMPRESSION
+            if level > 0:
+                dst = upload_dir / f"{cache_key}.olean.zst"
+                size, sha, md5 = compress_file_zstd(cached_path, dst, level=level)
+                return dst, size, sha, md5, f"zstd:{level}"
+            # A private hardlink also survives eviction of the shared cache during a PUT retry.
+            dst = upload_dir / f"{cache_key}.olean"
+            self._publish_olean_locked(cached_path, dst)
+            sha, md5 = sha256_and_md5_b64_file(dst)
+            return dst, dst.stat().st_size, sha, md5, ""
 
     def leck_installed_marker_path(self, cache_key: str) -> Path:
         return self.leck_installed_dir / f"{cache_key}.json"
@@ -206,54 +324,95 @@ class SharedLocalCache:
         size_bytes: int,
         *,
         md5_b64: str | None = None,
+        digest: OleanPartDigest | None = None,
     ) -> Path:
-        """Persist a tiny sidecar recording the SHA-256 of an immutable cached `.olean`."""
-        self.olean_hashes_dir.mkdir(parents=True, exist_ok=True)
-        dst = self.olean_hash_path(cache_key)
-        doc: dict[str, object] = {"sha256": sha256, "size": int(size_bytes)}
-        if md5_b64:
-            doc["md5_b64"] = md5_b64
-        payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(dir=self.olean_hashes_dir, prefix=".ohash-")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-            if os.name == "posix":
-                os.chmod(tmp_name, 0o644)
-            os.replace(tmp_name, dst)
-        finally:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-        return dst
+        """Persist primary-only metadata for the current immutable cache generation.
 
-    def get_olean_sha256(self, cache_key: str, *, expected_size: int | None = None) -> str | None:
-        """Return cached SHA-256 for `cache_key.olean` if sidecar is valid and size matches."""
-        p = self.olean_hash_path(cache_key)
-        if not p.is_file() or p.is_symlink():
-            return None
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            p.unlink(missing_ok=True)
-            return None
-        if not isinstance(data, dict):
-            p.unlink(missing_ok=True)
-            return None
-        sha = data.get("sha256")
-        size = data.get("size")
-        if (
-            not isinstance(sha, str)
-            or len(sha) != 64
-            or any(c not in "0123456789abcdef" for c in sha)
-            or not isinstance(size, int)
-            or size < 0
-        ):
-            p.unlink(missing_ok=True)
-            return None
-        if expected_size is not None and size != expected_size:
-            p.unlink(missing_ok=True)
-            return None
-        return sha
+        A stat-bound digest can avoid rehashing. Older callers are recalibrated under
+        the cache lock so eviction and recreation cannot attach an obsolete digest.
+        """
+        with self._prune_lock(blocking=True):
+            dst = self.olean_hash_path(cache_key)
+            primary = self.path_for(ArtifactKind.OLEAN, cache_key)
+            if not self._olean_complete(primary):
+                dst.unlink(missing_ok=True)
+                return dst
+            can_reuse = (
+                digest is not None
+                and digest.sha256 == sha256
+                and digest.size == size_bytes
+                and (md5_b64 is None or digest.md5_b64 == md5_b64)
+                and digest.matches_path(primary)
+            )
+            if not can_reuse:
+                if md5_b64 is None:
+                    sha256 = sha256_file(primary)
+                else:
+                    sha256, md5_b64 = sha256_and_md5_b64_file(primary)
+            size_bytes = primary.stat().st_size
+            self.olean_hashes_dir.mkdir(parents=True, exist_ok=True)
+            doc: dict[str, object] = {"sha256": sha256, "size": size_bytes}
+            if md5_b64:
+                doc["md5_b64"] = md5_b64
+            payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=self.olean_hashes_dir, prefix=".ohash-")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                if os.name == "posix":
+                    os.chmod(tmp_name, 0o644)
+                os.replace(tmp_name, dst)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+            return dst
+
+    def get_olean_sha256(
+        self,
+        cache_key: str,
+        *,
+        expected_size: int | None = None,
+        expected_path: Path | None = None,
+    ) -> str | None:
+        """Return primary SHA-256 for a complete cache entry with matching size metadata."""
+        with self._prune_lock(blocking=True):
+            p = self.olean_hash_path(cache_key)
+            primary = self.path_for(ArtifactKind.OLEAN, cache_key)
+            if not self._olean_complete(primary):
+                p.unlink(missing_ok=True)
+                return None
+            if not p.is_file() or p.is_symlink():
+                return None
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                p.unlink(missing_ok=True)
+                return None
+            if not isinstance(data, dict):
+                p.unlink(missing_ok=True)
+                return None
+            sha = data.get("sha256")
+            size = data.get("size")
+            if (
+                not isinstance(sha, str)
+                or len(sha) != 64
+                or any(c not in "0123456789abcdef" for c in sha)
+                or not isinstance(size, int)
+                or size < 0
+                or size != primary.stat().st_size
+            ):
+                p.unlink(missing_ok=True)
+                return None
+            if expected_size is not None and size != expected_size:
+                p.unlink(missing_ok=True)
+                return None
+            if expected_path is not None:
+                try:
+                    if not os.path.samestat(primary.stat(), expected_path.stat()):
+                        return None
+                except OSError:
+                    return None
+            return sha
 
     def pending_upload_path(self, cache_key: str, kind: ArtifactKind) -> Path:
         return self.pending_upload_dir / f"{cache_key}.{kind.value}.json"
@@ -580,10 +739,21 @@ class SharedLocalCache:
         return rel_to_markers, removed
 
     def _prune_ephemeral_locked(self, now: float, *, pinned_olean_names: set[str] | None = None) -> int:
-        """Clean stale `leck/queries`, `leck/staging`, `leck/locks`, and redundant installed `.leck.tar.gz`."""
+        """Clean interrupted olean staging, stale Leck files and redundant installed bundles."""
         removed = 0
         q_cutoff = now - self.ephemeral_max_age_s
         l_cutoff = now - (self.ephemeral_max_age_s * 2.0)
+
+        # Olean publication holds this same lock throughout staging, so these are abandoned.
+        for entry in self.olean_dir.glob(".olean-publish-*"):
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
 
         # 1. Stale files under leck/queries/** (preserve top-level subdirs records/objects/goals)
         if self.leck_queries_dir.is_dir():
@@ -698,13 +868,25 @@ class SharedLocalCache:
                 for p in d.iterdir():
                     if not p.is_file() or p.name.startswith("."):
                         continue
+                    if d == self.olean_dir and p.name.endswith((".olean.server", ".olean.private", ".olean.split")):
+                        primary = p.with_suffix("")
+                        if not primary.exists():
+                            self._remove_olean(primary)
+                        continue
                     try:
                         st = p.stat()
+                        size = st.st_size
+                        if d == self.olean_dir and p.name.endswith(".olean"):
+                            size += sum(
+                                part.stat().st_size
+                                for suffix in (".server", ".private", ".split")
+                                if (part := Path(str(p) + suffix)).is_file()
+                            )
                     except FileNotFoundError:
                         continue
                     leck_rel = f"{leck_sub}/{p.name}" if leck_sub is not None else None
-                    entries.append((st.st_mtime_ns, st.st_size, p, leck_rel))
-                    total += st.st_size
+                    entries.append((st.st_mtime_ns, size, p, leck_rel))
+                    total += size
 
             # Determine if eviction is needed (cache cap OR whole-disk free floor)
             disk_deficit = 0
@@ -786,7 +968,10 @@ class SharedLocalCache:
                     if total <= target_bytes:
                         break
                     try:
-                        p.unlink()
+                        if leck_rel is None and p.name.endswith(".olean"):
+                            self._remove_olean(p)
+                        else:
+                            p.unlink()
                         total -= size
                         evicted += 1
                     except FileNotFoundError:
@@ -869,8 +1054,14 @@ class SharedLocalCache:
                 self.unpin_pending_upload(ckey, kind)
                 p = self.path_for(kind, ckey)
                 try:
-                    p.unlink()
-                    removed += 1
+                    if kind == ArtifactKind.OLEAN:
+                        removed += sum(
+                            Path(str(p) + suffix).exists() for suffix in ("", ".server", ".private", ".split")
+                        )
+                        self._remove_olean(p)
+                    else:
+                        p.unlink()
+                        removed += 1
                 except FileNotFoundError:
                     pass
                 except OSError:
