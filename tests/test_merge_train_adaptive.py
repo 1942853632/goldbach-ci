@@ -14,6 +14,13 @@ class _FakeStore:
     def __init__(self, pending_jobs: list[dict[str, Any]]) -> None:
         self.pending = list(pending_jobs)
         self.archived: list[tuple[str, ArchiveStatus, str | None]] = []
+        self.kv: dict[str, str] = {}
+
+    def get_kv(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    def set_kv(self, key: str, value: str) -> None:
+        self.kv[key] = value
 
     def list_pending_archives(self, limit: int = 16) -> list[dict[str, Any]]:
         return self.pending[:limit]
@@ -44,27 +51,38 @@ class _FakeStorage:
 
 
 class _FakeRepo:
-    def __init__(self) -> None:
+    def __init__(self, *, sync_results: list[tuple[str | None, bool, bool]] | None = None) -> None:
         self.batches: list[list[str]] = []
         self.synced = 0
+        self._sync_results = list(sync_results or [])
 
     async def merge_batch(self, payloads: list[tuple[dict[str, Any], bytes]]) -> list[dict[str, Any]]:
         self.batches.append([job["job_id"] for job, _ in payloads])
+        sha = f"{len(self.batches):040x}"
         return [
             {
                 "job_id": job["job_id"],
                 "status": "archived",
-                "commit_sha": "a" * 40,
+                "commit_sha": sha,
                 "pr_url": "https://github.com/example/repo/pull/1",
             }
             for job, _ in payloads
         ]
 
-    def sync_and_scan(self) -> None:
+    def sync_and_scan(self) -> tuple[str | None, bool, bool]:
         self.synced += 1
+        if self._sync_results:
+            return self._sync_results.pop(0)
+        return (f"{self.synced:040x}", True, False)
 
 
-def _make_runtime(pending_count: int, *, batch_size: int = 4, fail_keys: set[str] | None = None) -> tuple[MasterRuntime, _FakeStore, _FakeRepo]:
+def _make_runtime(
+    pending_count: int,
+    *,
+    batch_size: int = 4,
+    fail_keys: set[str] | None = None,
+    sync_results: list[tuple[str | None, bool, bool]] | None = None,
+) -> tuple[MasterRuntime, _FakeStore, _FakeRepo]:
     jobs = [
         {"job_id": f"job_{i:02d}", "bundle_key": f"bundles/job_{i:02d}.tar.gz"}
         for i in range(pending_count)
@@ -81,7 +99,7 @@ def _make_runtime(pending_count: int, *, batch_size: int = 4, fail_keys: set[str
     )
     store = _FakeStore(jobs)
     storage = _FakeStorage(fail_keys=fail_keys)
-    repo = _FakeRepo()
+    repo = _FakeRepo(sync_results=sync_results)
     rt = MasterRuntime(cfg, store, storage, repo)  # type: ignore[arg-type]
     return rt, store, repo
 
@@ -136,3 +154,44 @@ def test_merge_train_loop_uses_short_sleep_when_backlog_exists() -> None:
     # First batch took 3 of 5 -> backlog remains -> short sleep (5s)
     # Second batch took 2 of 2 -> drained -> normal merge_interval_s (120s)
     assert sleeps == [5, 120]
+
+
+def test_run_merge_train_once_updates_current_main_sha_and_base_snapshot() -> None:
+    new_sha = "b" * 40
+    rt, store, _repo = _make_runtime(
+        pending_count=2,
+        batch_size=4,
+        sync_results=[(new_sha, True, True)],
+    )
+    triggered: list[tuple[str, str | None]] = []
+
+    def _fake_trigger(reason: str, target_main_sha: str | None = None) -> dict[str, Any]:
+        triggered.append((reason, target_main_sha))
+        return {"job_id": "base-snap-test"}
+
+    rt.trigger_base_snapshot_build = _fake_trigger  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        n = await rt.run_merge_train_once()
+        assert n == 2
+        assert store.get_kv("current_main_sha") == new_sha
+        assert triggered == [("main-base-changed", new_sha)]
+
+    asyncio.run(_run())
+
+
+def test_sync_repo_and_record_heals_stale_current_main_sha_even_when_unchanged() -> None:
+    stale_sha = "1" * 40
+    actual_sha = "2" * 40
+    rt, store, _repo = _make_runtime(
+        pending_count=0,
+        sync_results=[(actual_sha, False, False)],
+    )
+    store.set_kv("current_main_sha", stale_sha)
+
+    async def _run() -> None:
+        sha, changed, base_changed = await rt.sync_repo_and_record()
+        assert (sha, changed, base_changed) == (actual_sha, False, False)
+        assert store.get_kv("current_main_sha") == actual_sha
+
+    asyncio.run(_run())

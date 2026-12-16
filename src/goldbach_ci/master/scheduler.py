@@ -869,15 +869,19 @@ class MasterRuntime:
                     self.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, err_text)
         return delivered
 
+    async def sync_repo_and_record(self) -> tuple[str | None, bool, bool]:
+        sha, changed, base_changed = await asyncio.to_thread(self.repo.sync_and_scan)
+        if sha and (changed or self.store.get_kv("current_main_sha") != sha):
+            self.store.set_kv("current_main_sha", sha)
+        if sha and changed and base_changed:
+            LOG.info("Base layer changed at %s, queueing build_base_snapshot", sha[:12])
+            self.trigger_base_snapshot_build("main-base-changed", target_main_sha=sha)
+        return sha, changed, base_changed
+
     async def _git_poll_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                sha, changed, base_changed = await asyncio.to_thread(self.repo.sync_and_scan)
-                if sha and changed:
-                    self.store.set_kv("current_main_sha", sha)
-                    if base_changed:
-                        LOG.info("Base layer changed at %s, queueing build_base_snapshot", sha[:12])
-                        self.trigger_base_snapshot_build("main-base-changed", target_main_sha=sha)
+                await self.sync_repo_and_record()
             except Exception:
                 LOG.exception("Git poll error")
             await self._sleep(self.cfg.github_sync.poll_interval_s)
@@ -988,7 +992,7 @@ class MasterRuntime:
             elif st == ArchiveStatus.CONFLICT:
                 await self.reclaim_conflict_job_cache(out["job_id"])
         if archived_count:
-            await asyncio.to_thread(self.repo.sync_and_scan)
+            await self.sync_repo_and_record()
         return archived_count
 
     def prune_unused_pins(self) -> int:
