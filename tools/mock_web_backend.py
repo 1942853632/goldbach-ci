@@ -1,13 +1,13 @@
-"""Minimal experimental Web backend for end-to-end testing of Goldbach CI v2.
+"""Minimal experimental Web backend for end-to-end testing of Goldbach CI v4.
 
 Runs locally (default http://0.0.0.0:8790) to:
   1. Submit real .tar.gz proof jobs (presets for Conjectures.CITest.* or custom Lean code)
-     to Master `POST /ci/v2/jobs`.
+     to Master `POST /ci/v4/jobs`.
   2. Receive and cryptographically verify HMAC-SHA256 webhooks from Master:
-     - `POST /web/ci-v2/events` (running / phase[compiled] / completed / cancelled)
-     - `POST /web/ci-v2/archived` (Merge Train PR archive results)
-  3. Query `GET /ci/v2/jobs/{job_id}`, incremental logs `GET /ci/v2/jobs/{job_id}/log`,
-     and cancel jobs `POST /ci/v2/jobs/{job_id}/cancel`.
+     - `POST /web/ci-v4/events` (running / phase[compiled] / completed / cancelled)
+     - `POST /web/ci-v4/archived` (Merge Train PR archive results)
+  3. Query `GET /ci/v4/jobs/{job_id}`, incremental logs `GET /ci/v4/jobs/{job_id}/log`,
+     and cancel jobs `POST /ci/v4/jobs/{job_id}/cancel`.
   4. Test auth failure paths (invalid Web ingest token 401, tampered webhook signature 401).
 
 Usage:
@@ -161,7 +161,7 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_ci_v2_webhook(
+def verify_ci_v4_webhook(
     secret: str,
     timestamp_header: str | None,
     signature_header: str | None,
@@ -201,7 +201,7 @@ class SubmitBody(BaseModel):
 
 
 def build_app(master_url: str, ingest_token: str, callback_secret: str, callback_base_url: str) -> FastAPI:
-    app = FastAPI(title="Goldbach CI v2 Mock Web Backend")
+    app = FastAPI(title="Goldbach CI v4 Mock Web Backend")
     state: dict[str, Any] = {
         "master_url": master_url.rstrip("/"),
         "ingest_token": ingest_token,
@@ -270,7 +270,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
         tok = "WRONG-INVALID-TOKEN-FOR-AUTH-TEST" if req.use_bad_token else state["ingest_token"]
         async with httpx2.AsyncClient(timeout=20.0, trust_env=False) as client:
             resp = await client.post(
-                f"{state['master_url']}/ci/v2/jobs",
+                f"{state['master_url']}/ci/v4/jobs",
                 headers={"Authorization": f"Bearer {tok}"},
                 data={"meta": json.dumps(meta)},
                 files={"bundle": (f"{module}.tar.gz", archive, "application/gzip")},
@@ -295,7 +295,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
     async def proxy_job(job_id: str) -> dict[str, Any]:
         async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.get(
-                f"{state['master_url']}/ci/v2/jobs/{job_id}",
+                f"{state['master_url']}/ci/v4/jobs/{job_id}",
                 headers={"Authorization": f"Bearer {state['ingest_token']}"},
             )
         return {"http_status": r.status_code, "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text}
@@ -304,7 +304,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
     async def proxy_log(job_id: str, offset: int = 0) -> dict[str, Any]:
         async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.get(
-                f"{state['master_url']}/ci/v2/jobs/{job_id}/log",
+                f"{state['master_url']}/ci/v4/jobs/{job_id}/log",
                 params={"offset": offset},
                 headers={"Authorization": f"Bearer {state['ingest_token']}"},
             )
@@ -314,7 +314,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
     async def proxy_cancel(job_id: str) -> dict[str, Any]:
         async with httpx2.AsyncClient(timeout=15.0, trust_env=False) as client:
             r = await client.post(
-                f"{state['master_url']}/ci/v2/jobs/{job_id}/cancel",
+                f"{state['master_url']}/ci/v4/jobs/{job_id}/cancel",
                 headers={"Authorization": f"Bearer {state['ingest_token']}"},
                 json={"reason": "cancelled_from_mock_web"},
             )
@@ -322,7 +322,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
 
     @app.post("/api/test-bad-webhook")
     async def test_bad_webhook() -> dict[str, Any]:
-        """Self-test: send a forged signature to /web/ci-v2/events and confirm 401 rejection."""
+        """Self-test: send a forged signature to /web/ci-v4/events and confirm 401 rejection."""
         async with httpx2.AsyncClient(timeout=10.0, trust_env=False) as client:
             r = await client.post(
                 f"{state['callback_base_url']}/events",
@@ -339,7 +339,7 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
         raw = await request.body()
         ts = request.headers.get("X-Goldbach-CI-Timestamp")
         sig = request.headers.get("X-Goldbach-CI-Signature")
-        ok, reason = verify_ci_v2_webhook(state["callback_secret"], ts, sig, raw)
+        ok, reason = verify_ci_v4_webhook(state["callback_secret"], ts, sig, raw)
         try:
             payload = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -364,13 +364,13 @@ def build_app(master_url: str, ingest_token: str, callback_secret: str, callback
             raise HTTPException(status_code=401, detail={"code": "invalid_webhook_signature", "reason": reason})
         return {"ok": True, "duplicate": duplicate}
 
-    @app.post("/web/ci-v2/events")
+    @app.post("/web/ci-v4/events")
     async def recv_events(request: Request) -> dict[str, Any]:
-        return await _handle_webhook("/web/ci-v2/events", request)
+        return await _handle_webhook("/web/ci-v4/events", request)
 
-    @app.post("/web/ci-v2/archived")
+    @app.post("/web/ci-v4/archived")
     async def recv_archived(request: Request) -> dict[str, Any]:
-        return await _handle_webhook("/web/ci-v2/archived", request)
+        return await _handle_webhook("/web/ci-v4/archived", request)
 
     return app
 
@@ -379,7 +379,7 @@ INDEX_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>Goldbach CI v2 — 实验 Web 后端</title>
+  <title>Goldbach CI v4 — 实验 Web 后端</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:20px; }
     .wrap { max-width:1280px; margin:0 auto; display:grid; gap:16px; }
@@ -408,7 +408,7 @@ INDEX_HTML = """<!doctype html>
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <div>
-        <h2>Goldbach CI v2 — 最小实验 Web 后端（发单 / 查状态 / 验签回执）</h2>
+        <h2>Goldbach CI v4 — 最小实验 Web 后端（发单 / 查状态 / 验签回执）</h2>
         <div id="cfgInfo" class="mono" style="font-size:12px;color:#94a3b8"></div>
       </div>
       <div class="row">
@@ -534,9 +534,9 @@ async function inspectJob(jobId) {
     fetch(`/api/job/${jobId}/log?offset=0`).then(r => r.json()),
   ]);
   document.getElementById('jobDetail').textContent =
-    `=== GET /ci/v2/jobs/${jobId} (HTTP ${d.http_status}) ===\n` +
+    `=== GET /ci/v4/jobs/${jobId} (HTTP ${d.http_status}) ===\n` +
     JSON.stringify(d.body, null, 2) +
-    `\n\n=== GET /ci/v2/jobs/${jobId}/log (HTTP ${l.http_status}) ===\n` +
+    `\n\n=== GET /ci/v4/jobs/${jobId}/log (HTTP ${l.http_status}) ===\n` +
     (l.body?.content || JSON.stringify(l.body));
 }
 async function cancelJob(jobId) {
@@ -553,8 +553,11 @@ setInterval(refresh, 3000);
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Minimal experimental Web backend for Goldbach CI v2")
-    parser.add_argument("--master", default=os.environ.get("CI_V2_MASTER_URL", "http://192.168.86.210:8780"))
+    parser = argparse.ArgumentParser(description="Minimal experimental Web backend for Goldbach CI v4")
+    parser.add_argument(
+        "--master",
+        default=os.environ.get("CI_V4_MASTER_URL") or os.environ.get("CI_V2_MASTER_URL", "http://192.168.86.210:8780"),
+    )
     parser.add_argument("--web-token", default=os.environ.get("CI_WEB_TOKEN", ""))
     parser.add_argument("--ingest-token", default=os.environ.get("CI_WEB_INGEST_TOKEN", ""))
     parser.add_argument("--callback-secret", default=os.environ.get("CI_WEB_CALLBACK_SECRET", ""))
@@ -566,7 +569,7 @@ def main() -> None:
     ingest_tok = args.ingest_token or args.web_token
     cb_secret = args.callback_secret or args.web_token
     cb_host = args.callback_host or detect_lan_ip()
-    cb_base = f"http://{cb_host}:{args.port}/web/ci-v2"
+    cb_base = f"http://{cb_host}:{args.port}/web/ci-v4"
     print(f"[Mock Web] Master={args.master}")
     print(f"[Mock Web] Callback URL={cb_base}/{{events,archived}}")
     print(f"[Mock Web] Open UI: http://127.0.0.1:{args.port}/")

@@ -289,7 +289,7 @@ CI 仅负责执行资源硬顶与并发护栏（不感知积分/计费逻辑）�
 
 ```json
 {
-  "service_version": "4.2.15",
+  "service_version": "4.6.0",
   "current_main_sha": "a1b2c3d4...",
   "target_base_snapshot_id": "snap-20261207...",
   "tiers": [

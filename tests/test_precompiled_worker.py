@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import tarfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -151,7 +152,8 @@ async def test_precompiled_worker_audits_then_replays_without_compiling(tmp_path
             suffixes = {Path(part).suffix for part in digests}
             if path.name == "Precompiled.olean":
                 assert {".olean", ".server", ".private"}.issubset(suffixes)
-            assert all(Path(part).stat().st_mode & 0o777 == 0o444 for part in digests)
+            if os.name == "posix":
+                assert all(Path(part).stat().st_mode & 0o777 == 0o444 for part in digests)
             events.append("hash")
             return digests
 
