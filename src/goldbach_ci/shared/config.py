@@ -303,8 +303,15 @@ class WorkerConfig(BaseModel):
     lean_bin: str = "lean"
     leck_bin: str = "leck"
     leck_worker_bin: str = "leck-worker"
-    # Optional absolute path to the unpacked Linux x86_64 Leck v0.5.4 release (contains bin/).
+    # Optional absolute path to the unpacked or source-built Linux x86_64 Leck v0.5.4 dir (contains bin/).
     leck_kernel_shadow_dir: str = ""
+    # Optional per-host SHA-256 overrides ({"leck": "...", "leck-worker": "..."}) for `-Ctarget-cpu=native` builds.
+    leck_kernel_shadow_pins: dict[str, str] = Field(default_factory=dict)
+    leck_kernel_shadow_jobs: int = Field(default=1, ge=1, le=16)
+    leck_kernel_shadow_threads: int = Field(default=1, ge=1, le=16)
+    leck_kernel_shadow_max_cpus: float = Field(default=0.0, ge=0.0, le=64.0)
+    leck_kernel_shadow_memory_mb: int = Field(default=8192, ge=1024)
+    leck_kernel_shadow_timeout_s: int = Field(default=120, ge=10, le=3600)
     expected_lean_version: str = "4.36.0"
     mock_executor: bool = False  # Only for local tests / dev dry-run without Lean
 

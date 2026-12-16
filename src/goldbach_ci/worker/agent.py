@@ -689,9 +689,14 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             ):
                 try:
                     await observe_kernel_shadow(
-                        cfg=self.cfg, work_dir=job_tmp, base_dir=self.base_dir,
-                        limits=lease.resource_limits, module=lease.module, job_id=job_id,
+                        cfg=self.cfg,
+                        work_dir=job_tmp,
+                        base_dir=self.base_dir,
+                        limits=lease.resource_limits,
+                        module=lease.module,
+                        job_id=job_id,
                         stop_event=self._stop,
+                        formal_replay_ms=result_req.metrics.leck_replay_ms,
                     )
                 except Exception:
                     LOG.warning("Leck kernel shadow failed for job %s", job_id, exc_info=True)

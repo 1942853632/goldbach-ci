@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import platform
+import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..shared.config import WorkerConfig
@@ -16,10 +18,11 @@ from .sandbox import ExecResult, SandboxRunner
 
 LOG = logging.getLogger(__name__)
 VERSION = "0.5.4"
-PINS = {
+PINS: dict[str, str] = {
     "leck": "f8fb07e352ca1d3a431904f8d1e4b8a466d28d13459c08c6570142bf3fd67554",
     "leck-worker": "34f18c85bd8528bf3fc6c0a5517000eb118c46c74c4f2cac0f029bdb9b349b04",
 }
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 CAPTURE_BYTES = 2 * 1024 * 1024
 
 
@@ -38,9 +41,12 @@ def _replay_result(res: ExecResult, module: str) -> str:
         by_name = {row["name"]: row for row in rows}
         if report["targets"] != [module] or len(rows) != len(by_name):
             return "incomplete"
-        if res.returncode == 0 and report["outcome"] == "verified" and all(
-            row["state"] == "replayed" and row["replay_count"] == 1 for row in rows
-        ) and module in by_name:
+        if (
+            res.returncode == 0
+            and report["outcome"] == "verified"
+            and all(row["state"] == "replayed" and row["replay_count"] == 1 for row in rows)
+            and module in by_name
+        ):
             return "verified"
         if res.returncode == 1 and report["outcome"] == "rejected" and any(
             row["state"] == "rejected" for row in rows
@@ -51,22 +57,55 @@ def _replay_result(res: ExecResult, module: str) -> str:
     return "incomplete"
 
 
-def _verified_bin_dir(release: Path) -> Path:
+def _failure_detail(res: ExecResult) -> str:
+    text = (res.stderr or res.stdout or "").strip()
+    if not text:
+        return ""
+    one_line = " ".join(text.split())
+    return one_line[:240]
+
+
+def _resolve_effective_pins(custom_pins: Mapping[str, str] | None) -> dict[str, str]:
+    if not custom_pins:
+        return dict(PINS)
+    resolved: dict[str, str] = {}
+    for name in PINS:
+        raw = str(custom_pins.get(name, "")).strip().lower()
+        if not _HEX64_RE.fullmatch(raw):
+            raise ValueError(f"Invalid leck_kernel_shadow_pins SHA-256 for {name}")
+        resolved[name] = raw
+    return resolved
+
+
+def _verified_bin_dir(release: Path, custom_pins: Mapping[str, str] | None = None) -> Path:
     if not release.is_absolute():
         raise ValueError("leck_kernel_shadow_dir must be absolute")
+    pins = _resolve_effective_pins(custom_pins)
     bin_dir = release.resolve(strict=True) / "bin"
-    for name, expected in PINS.items():
+    for name, expected in pins.items():
         path = bin_dir / name
         if path.is_symlink() or not path.is_file() or sha256_file(path) != expected:
-            raise ValueError(f"Leck shadow {VERSION} release hash mismatch for {name}")
+            raise ValueError(f"Leck shadow {VERSION} hash mismatch for {name}")
     return bin_dir
 
 
 async def observe_kernel_shadow(
-    *, cfg: WorkerConfig, work_dir: Path, base_dir: Path, limits: ResourceLimits,
-    module: str, job_id: str, stop_event: asyncio.Event,
+    *,
+    cfg: WorkerConfig,
+    work_dir: Path,
+    base_dir: Path,
+    limits: ResourceLimits,
+    module: str,
+    job_id: str,
+    stop_event: asyncio.Event,
+    formal_replay_ms: int | None = None,
 ) -> None:
-    if cfg.sandbox != "systemd" or not cfg.sandbox_user or platform.system() != "Linux" or platform.machine() != "x86_64":
+    if (
+        cfg.sandbox != "systemd"
+        or not cfg.sandbox_user
+        or platform.system() != "Linux"
+        or platform.machine() != "x86_64"
+    ):
         return
     import fcntl
 
@@ -81,7 +120,9 @@ async def observe_kernel_shadow(
         except BlockingIOError:
             LOG.info("Leck kernel shadow job=%s skipped=busy", job_id)
             return
-        bin_dir = await asyncio.to_thread(_verified_bin_dir, Path(cfg.leck_kernel_shadow_dir))
+        bin_dir = await asyncio.to_thread(
+            _verified_bin_dir, Path(cfg.leck_kernel_shadow_dir), cfg.leck_kernel_shadow_pins
+        )
         lean = Path(cfg.lean_bin)
         if not lean.is_absolute() or stop_event.is_set():
             return
@@ -89,22 +130,81 @@ async def observe_kernel_shadow(
         scratch_mb = min(2048, limits.memory_mb // 4)
         if scratch_mb < 256:
             return
-        seconds = min(120, limits.replay_timeout_s)
+        eff_j = max(1, min(16, int(cfg.leck_kernel_shadow_jobs)))
+        eff_t = max(1, min(16, int(cfg.leck_kernel_shadow_threads)))
+        if cfg.leck_kernel_shadow_max_cpus > 0:
+            cpus_cap = float(cfg.leck_kernel_shadow_max_cpus)
+        else:
+            cpus_cap = min(float(eff_j * eff_t), float(limits.cpus))
+        mem_cap = min(max(1024, int(cfg.leck_kernel_shadow_memory_mb)), limits.memory_mb)
+        seconds = min(max(10, int(cfg.leck_kernel_shadow_timeout_s)), limits.replay_timeout_s)
         sandbox = SandboxRunner(sandbox_user=cfg.sandbox_user, sandbox_slice=cfg.sandbox_slice)
         res = await sandbox.run(
-            [str(bin_dir / "leck"), "verify", "--prepared", str(prepared), "--fresh", "--json",
-             "--artifact-dir", "/tmp/leck-shadow", "-j1", "-t1"],
+            [
+                str(bin_dir / "leck"),
+                "verify",
+                "--prepared",
+                str(prepared),
+                "--fresh",
+                "--json",
+                "--artifact-dir",
+                "/tmp/leck-shadow",
+                f"-j{eff_j}",
+                f"-t{eff_t}",
+            ],
             cwd=work_dir,
-            env={"PATH": f"{lean.parent}:/usr/bin:/bin", "LEAN_SYSROOT": str(lean.parent.parent),
-                 "LECK_WORKER": str(bin_dir / "leck-worker"), "LECK_KERNEL": "independent",
-                 "LEAN_NUM_THREADS": "1", "RUST_MIN_STACK": str(128 * 1024 * 1024),
-                 "HOME": "/tmp", "TMPDIR": "/tmp"},
-            readonly_paths=[work_dir, base_dir, lean.parent.parent, bin_dir], readwrite_paths=[],
-            limits=limits, cpus_override=min(1.0, limits.cpus), memory_mb_override=min(8192, limits.memory_mb),
-            timeout_s=seconds, runtime_max_s=seconds, scratch_mb=scratch_mb, capture_limit=CAPTURE_BYTES,
+            env={
+                "PATH": f"{lean.parent}:/usr/bin:/bin",
+                "LEAN_SYSROOT": str(lean.parent.parent),
+                "LECK_WORKER": str(bin_dir / "leck-worker"),
+                "LECK_KERNEL": "independent",
+                "LEAN_NUM_THREADS": str(eff_t),
+                "RUST_MIN_STACK": str(128 * 1024 * 1024),
+                "HOME": "/tmp",
+                "TMPDIR": "/tmp",
+            },
+            readonly_paths=[work_dir, base_dir, lean.parent.parent, bin_dir],
+            readwrite_paths=[],
+            limits=limits,
+            cpus_override=cpus_cap,
+            memory_mb_override=mem_cap,
+            timeout_s=seconds,
+            runtime_max_s=seconds,
+            scratch_mb=scratch_mb,
+            capture_limit=CAPTURE_BYTES,
             cancel_event=stop_event,
         )
-        LOG.info("Leck kernel shadow job=%s version=%s formal=accepted replay=%s wall_s=%.3f peak_mem_mb=%.1f",
-                 job_id, VERSION, _replay_result(res, module), res.wall_s, res.peak_mem_mb)
+        replay = _replay_result(res, module)
+        formal_ms_str = str(formal_replay_ms) if formal_replay_ms is not None else "-"
+        if replay == "verified":
+            LOG.info(
+                "Leck kernel shadow job=%s module=%s version=%s profile=%dj%dt formal=accepted "
+                "formal_replay_ms=%s replay=%s wall_s=%.3f peak_mem_mb=%.1f",
+                job_id,
+                module,
+                VERSION,
+                eff_j,
+                eff_t,
+                formal_ms_str,
+                replay,
+                res.wall_s,
+                res.peak_mem_mb,
+            )
+        else:
+            LOG.warning(
+                "Leck kernel shadow job=%s module=%s version=%s profile=%dj%dt formal=accepted "
+                "formal_replay_ms=%s replay=%s rc=%d wall_s=%.3f peak_mem_mb=%.1f detail=%s",
+                job_id,
+                module,
+                VERSION,
+                eff_j,
+                eff_t,
+                formal_ms_str,
+                replay,
+                res.returncode,
+                res.wall_s,
+                res.peak_mem_mb,
+                _failure_detail(res),
+            )
     finally:
         os.close(fd)
