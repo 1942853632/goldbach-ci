@@ -291,6 +291,8 @@ class SandboxRunner:
         unit_name: str | None = None,
         cpus_override: float | None = None,
         memory_mb_override: int | None = None,
+        scratch_mb: int = 0,
+        runtime_max_s: int = 0,
     ) -> tuple[list[str], str | None]:
         if self.mode != "systemd" or platform.system() != "Linux":
             return cmd, None
@@ -316,16 +318,25 @@ class SandboxRunner:
             f"--property=LimitSTACK={DEFAULT_STACK_LIMIT_BYTES}",
             "--property=LimitCORE=0",
             "--property=PrivateNetwork=yes",
-            "--property=PrivateTmp=yes",
+            f"--property=PrivateTmp={'no' if scratch_mb else 'yes'}",
             "--property=ProtectSystem=strict",
             "--property=NoNewPrivileges=yes",
         ]
+        if scratch_mb:
+            wrapped += [
+                f"--property=TemporaryFileSystem=/tmp:size={scratch_mb}M,mode=1777",
+                "--property=InaccessiblePaths=/var/tmp",
+                "--property=Nice=10",
+            ]
+        if runtime_max_s:
+            wrapped += [f"--property=RuntimeMaxSec={runtime_max_s}", "--property=TimeoutStopSec=5"]
         target_slice = self.effective_slice
         if target_slice:
             wrapped.insert(2, f"--slice={target_slice}")
         if self.sandbox_user:
             wrapped.append(f"--uid={self.sandbox_user}")
-        for key in FORWARDED_ENV_KEYS:
+        env_keys = (*FORWARDED_ENV_KEYS, "LECK_KERNEL", "LEAN_SYSROOT") if scratch_mb else FORWARDED_ENV_KEYS
+        for key in env_keys:
             val = env.get(key)
             if val:
                 wrapped.append(f"--setenv={key}={val}")
@@ -361,6 +372,9 @@ class SandboxRunner:
         deadline_fn: Callable[[], float] | None = None,
         on_stdout_line: Callable[[str], None] | None = None,
         on_stderr_line: Callable[[str], None] | None = None,
+        scratch_mb: int = 0,
+        runtime_max_s: int = 0,
+        capture_limit: int = 0,
     ) -> ExecResult:
         observe_cpu = sandbox_cpu_observer.get()
         await asyncio.to_thread(self.ensure_pool_limits, limits)
@@ -370,9 +384,11 @@ class SandboxRunner:
             env=env,
             limits=limits,
             readonly_paths=readonly_paths or [],
-            readwrite_paths=readwrite_paths or [cwd],
+            readwrite_paths=(readwrite_paths or []) if scratch_mb else (readwrite_paths or [cwd]),
             cpus_override=cpus_override,
             memory_mb_override=memory_mb_override,
+            scratch_mb=scratch_mb,
+            runtime_max_s=runtime_max_s,
         )
         t0 = time.monotonic()
         parent_slice_cg = _slice_cgroup_dir(self.effective_slice or "system.slice") if unit else None
@@ -494,11 +510,15 @@ class SandboxRunner:
                 return b""
             chunks: list[bytes] = []
             pending = bytearray()
+            captured = 0
             while True:
                 data = await stream.read(65536)
                 if not data:
                     break
-                chunks.append(data)
+                kept = data[:max(0, capture_limit + 1 - captured)] if capture_limit else data
+                if kept:
+                    chunks.append(kept)
+                    captured += len(kept)
                 if on_line is not None:
                     pending.extend(data)
                     while True:
@@ -523,7 +543,7 @@ class SandboxRunner:
 
         mon = asyncio.create_task(monitor_proc())
         try:
-            if on_stdout_line is None and on_stderr_line is None:
+            if not capture_limit and on_stdout_line is None and on_stderr_line is None:
                 out_b, err_b = await proc.communicate()
             else:
                 out_b, err_b, _ = await asyncio.gather(
