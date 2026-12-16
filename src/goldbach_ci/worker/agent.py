@@ -553,7 +553,14 @@ class WorkerAgent:
                     continue
                 if self._target_snapshot and self._target_snapshot.snapshot_id != self._base_snapshot_id:
                     await self._sync_base_snapshot(self._target_snapshot)
-                processed = await self.run_one_job(wait_s=self.cfg.lease_wait_s)
+                try:
+                    processed = await self.run_one_job(wait_s=self.cfg.lease_wait_s)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOG.warning("Worker poll loop error (will retry): %s", exc, exc_info=True)
+                    await self._sleep(2.0)
+                    continue
                 if not processed:
                     await self._sleep(0.2)
         finally:
@@ -797,6 +804,11 @@ class WorkerAgent:
         if resp.status_code in (401, 403):
             LOG.error("Worker JWT rejected during lease (HTTP %d): stopping worker", resp.status_code)
             self._stop.set()
+            return False
+        if resp.status_code == 429 or resp.status_code >= 500:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:200]
+            LOG.warning("Lease request returned transient HTTP %d (will retry): %s", resp.status_code, snippet)
+            await self._sleep(2.0)
             return False
         resp.raise_for_status()
         lease = WorkerLeaseResponse.model_validate(resp.json())

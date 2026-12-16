@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "goldbach-ci"
-version = "4.5.23"
+version = "4.5.24"
 description = "Goldbach CI v4 — decoupled Master/Worker distributed Lean 4.36.0 + Leck verification cluster (with V3 compat bridge)"
 readme = "README.md"
 license = "Apache-2.0"
