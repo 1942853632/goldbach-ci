@@ -6,6 +6,8 @@ import base64
 import hashlib
 import hmac
 import os
+import struct
+import tempfile
 import time
 from compression import zstd as _zstd
 from dataclasses import dataclass
@@ -14,6 +16,13 @@ from urllib.parse import quote, urlencode
 
 CACHE_KEY_VERSION = "goldbach-ci-v2-cache-v1"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+OLEAN_SPLIT_COMPRESSION = "olean-split-v1"
+OLEAN_SPLIT_MAGIC = b"GBCI-OLEAN-SPLIT\x00\x01"
+OLEAN_SPLIT_NAMES = (b"module.olean", b"module.olean.server", b"module.olean.private")
+OLEAN_MAX_BYTES = 16 * 1024**3
+OLEAN_SPLIT_MAX_WIRE_BYTES = OLEAN_MAX_BYTES + len(OLEAN_SPLIT_MAGIC) + sum(
+    len(name) + 1 + 8 for name in OLEAN_SPLIT_NAMES
+)
 
 
 @dataclass(frozen=True)
@@ -71,9 +80,130 @@ def olean_part_paths(olean_path: Path) -> list[Path]:
     parts = [olean_path]
     priv = Path(str(olean_path) + ".private")
     srv = Path(str(olean_path) + ".server")
-    if priv.is_file() and srv.is_file():
+    present = [p.exists() or p.is_symlink() for p in (srv, priv)]
+    if any(present) and not all(present):
+        raise OSError(f"incomplete split olean: {olean_path}")
+    if all(present):
         parts.extend([srv, priv])
+    if any(p.is_symlink() or not p.is_file() for p in parts):
+        raise OSError(f"olean parts must be regular files: {olean_path}")
+    if Path(str(olean_path) + ".split").exists() and len(parts) != 3:
+        raise OSError(f"split olean companions missing: {olean_path}")
     return parts
+
+
+def pack_olean_bundle(olean_path: Path, dst: Path) -> tuple[int, str, str]:
+    """Write a bounded v1 bundle with three literal names and big-endian uint64 lengths."""
+    parts = olean_part_paths(olean_path)
+    if len(parts) != 3:
+        raise ValueError("split olean bundle requires all three parts")
+    sizes = [p.stat().st_size for p in parts]
+    if sum(sizes) > OLEAN_MAX_BYTES:
+        raise ValueError("split olean exceeds expanded size limit")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".olean-bundle-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(OLEAN_SPLIT_MAGIC)
+            for name, part, size in zip(OLEAN_SPLIT_NAMES, parts, sizes, strict=True):
+                out.write(name + b"\x00" + struct.pack(">Q", size))
+                with part.open("rb") as src:
+                    remaining = size
+                    while remaining:
+                        chunk = src.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise OSError("olean part truncated during packaging")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                    if src.read(1):
+                        raise OSError("olean part grew during packaging")
+        sha, md5 = sha256_and_md5_b64_file(Path(tmp_name))
+        size = Path(tmp_name).stat().st_size
+        os.replace(tmp_name, dst)
+        return size, sha, md5
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
+def unpack_olean_bundle(src: Path, dst: Path) -> tuple[int, str]:
+    """Validate the entire fixed-name bundle before publishing companions and then the primary.
+
+    Callers use a private staging destination. No archive-supplied path is opened.
+    """
+    if src.stat().st_size > OLEAN_SPLIT_MAX_WIRE_BYTES:
+        raise ValueError("split olean wire size limit exceeded")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".olean-unpack-") as temp:
+        staged = Path(temp) / "module.olean"
+        paths = [staged, Path(str(staged) + ".server"), Path(str(staged) + ".private")]
+        total = 0
+        with src.open("rb") as wire:
+            if wire.read(len(OLEAN_SPLIT_MAGIC)) != OLEAN_SPLIT_MAGIC:
+                raise ValueError("invalid split olean magic")
+            for name, path in zip(OLEAN_SPLIT_NAMES, paths, strict=True):
+                if wire.read(len(name) + 1) != name + b"\x00":
+                    raise ValueError("invalid split olean member name or order")
+                size_bytes = wire.read(8)
+                if len(size_bytes) != 8:
+                    raise ValueError("truncated split olean member length")
+                size = struct.unpack(">Q", size_bytes)[0]
+                total += size
+                if total > OLEAN_MAX_BYTES:
+                    raise ValueError("split olean expanded size limit exceeded")
+                with path.open("wb") as out:
+                    remaining = size
+                    while remaining:
+                        data = wire.read(min(remaining, 1024 * 1024))
+                        if not data:
+                            raise ValueError("truncated split olean member")
+                        out.write(data)
+                        remaining -= len(data)
+            if wire.read(1):
+                raise ValueError("trailing split olean data")
+        primary_size = staged.stat().st_size
+        primary_sha = sha256_file(staged)
+        dst.unlink(missing_ok=True)
+        try:
+            Path(str(dst) + ".split").write_bytes(b"1\n")
+            for part, suffix in zip(paths[1:], (".server", ".private"), strict=True):
+                os.replace(part, Path(str(dst) + suffix))
+            os.replace(staged, dst)
+        except BaseException:
+            for suffix in ("", ".server", ".private", ".split"):
+                Path(str(dst) + suffix).unlink(missing_ok=True)
+            raise
+        return primary_size, primary_sha
+
+
+def decode_olean_file(src: Path, dst: Path, *, compression: str = "", expect_zstd: bool = False) -> tuple[int, str]:
+    """Decode a wire object into a private staging path, bounded to 16 GiB of raw data."""
+    if compression == OLEAN_SPLIT_COMPRESSION:
+        return unpack_olean_bundle(src, dst)
+    if compression and not compression.startswith("zstd"):
+        raise ValueError(f"unsupported olean compression: {compression}")
+    with src.open("rb") as wire:
+        prefix = wire.read(len(OLEAN_SPLIT_MAGIC))
+    if prefix == OLEAN_SPLIT_MAGIC:
+        raise ValueError("split olean container requires matching compression metadata")
+    is_zstd = expect_zstd or compression.startswith("zstd") or prefix.startswith(ZSTD_MAGIC)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    digest = hashlib.sha256()
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".olean-decode-") as temp:
+        staged = Path(temp) / "module.olean"
+        reader = _zstd.open(src, "rb") if is_zstd else src.open("rb")
+        with reader as inp, staged.open("wb") as out:
+            for chunk in iter(lambda: inp.read(1024 * 1024), b""):
+                total += len(chunk)
+                if total > OLEAN_MAX_BYTES:
+                    raise ValueError("olean expanded size limit exceeded")
+                out.write(chunk)
+                digest.update(chunk)
+        dst.unlink(missing_ok=True)
+        for suffix in (".server", ".private", ".split"):
+            Path(str(dst) + suffix).unlink(missing_ok=True)
+        os.replace(staged, dst)
+    return total, digest.hexdigest()
 
 
 def hash_olean_parts(

@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - Windows dev hosts
     fcntl = None  # type: ignore[assignment]
 
 from ..shared.hashing import OleanPartDigest, olean_part_paths, sha256_file
-from ..shared.policy import is_base_import, is_grh_import, parse_imports_fast, relpath_from_module
+from ..shared.policy import is_base_import, is_grh_import, parse_imports_path, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
 from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak
 
@@ -882,6 +882,112 @@ class LeckRunner:
             tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_LECK_OOM_LADDER
         )
 
+    async def audit_precompiled(
+        self,
+        *,
+        modules: list[str],
+        imports_by_module: dict[str, list[str]],
+        out_root: Path,
+        work_dir: Path,
+        base_dir: Path,
+        limits: ResourceLimits,
+        log_fn: Callable[[str], None],
+        cancel_event: asyncio.Event | None = None,
+        timeout_s: float | None = None,
+        deadline_fn: Callable[[], float] | None = None,
+    ) -> LeckOutcome:
+        """Audit uploaded data without importing it, then install IR-free artifacts."""
+        started = time.monotonic()
+        helper = Path(__file__).with_name("PrecompiledAudit.lean")
+        if not helper.is_file():
+            return LeckOutcome(Verdict.ERROR, "precompiled_auditor_missing", "trusted artifact auditor is unavailable")
+        clean_root = work_dir / "audited-artifacts"
+        clean_root.mkdir(exist_ok=True)
+        clean_root.chmod(0o777)
+        jobs = []
+        for module in modules:
+            relative = Path(relpath_from_module(module).removeprefix("lean/")).with_suffix(".olean")
+            jobs.append({
+                "module": module,
+                "source": str(out_root / relative),
+                "destination": str(clean_root / relative),
+                "imports": imports_by_module[module],
+            })
+        request_file = work_dir / "precompiled-audit.json"
+        request_file.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        env = dict(os.environ)
+        # The auditor elaborates only this shipped helper using the pinned toolchain.
+        # Submitted artifacts are opened as data from their exact controller-owned paths.
+        env.pop("LEAN_PATH", None)
+        env.pop("LEAN_SRC_PATH", None)
+        env["TMPDIR"] = str(work_dir)
+        budget = float(limits.compile_timeout_s) if timeout_s is None else max(0.0, timeout_s)
+        if deadline_fn is not None:
+            budget = min(budget, deadline_fn() - time.monotonic())
+        if budget <= 0:
+            return LeckOutcome(Verdict.ERROR, "precompiled_audit_timeout", "artifact audit deadline expired")
+        kwargs = {"deadline_fn": deadline_fn} if deadline_fn is not None else {}
+        log_fn(f"[PRECOMPILED] Auditing {len(jobs)} modules and removing compiler metadata")
+        result = await self.sandbox.run(
+            [self.lean_bin, "--run", str(helper), str(request_file)],
+            cwd=work_dir,
+            env=env,
+            limits=limits,
+            timeout_s=budget,
+            readonly_paths=[helper.parent, base_dir],
+            readwrite_paths=[work_dir],
+            cancel_event=cancel_event,
+            **kwargs,
+        )
+        stats = {
+            "replay_ms": int((time.monotonic() - started) * 1000),
+            "peak_mem_mb": result.peak_mem_mb,
+            "peak_ram_mb": result.peak_ram_mb,
+            "peak_swap_mb": result.peak_swap_mb,
+        }
+        if result.cancelled:
+            return LeckOutcome(Verdict.ERROR, "cancelled", "cancelled by master", **stats)
+        if result.timed_out:
+            return LeckOutcome(Verdict.ERROR, "precompiled_audit_timeout", "artifact audit timed out", **stats)
+        if result.oom_killed:
+            return LeckOutcome(Verdict.ERROR, "precompiled_audit_oom", "artifact audit exceeded its memory limit", **stats)
+        records = []
+        try:
+            records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            if any(not isinstance(record, dict) for record in records):
+                raise ValueError("invalid audit record")
+        except (ValueError, TypeError):
+            return LeckOutcome(
+                Verdict.ERROR, "precompiled_cache_unusable",
+                (result.stderr or result.stdout or "invalid artifact audit output")[:4000], **stats,
+            )
+        for record in records:
+            if record.get("ok") is not True:
+                error_code = str(record.get("error_code") or "precompiled_policy_violation")
+                return LeckOutcome(
+                    Verdict.REJECTED if error_code == "precompiled_policy_violation" else Verdict.ERROR,
+                    error_code,
+                    f"{record.get('module', '')}: {record.get('diagnostic', 'artifact audit failed')}", **stats,
+                )
+        if result.returncode != 0 or [record.get("module") for record in records] != modules:
+            return LeckOutcome(
+                Verdict.ERROR, "precompiled_cache_unusable",
+                (result.stderr or result.stdout or "artifact audit returned incomplete results")[:4000], **stats,
+            )
+        try:
+            for job in jobs:
+                clean = Path(job["destination"])
+                original = Path(job["source"])
+                expected_parts = olean_part_paths(original)
+                clean_parts = olean_part_paths(clean)
+                if len(clean_parts) != len(expected_parts) or not all(path.is_file() for path in clean_parts):
+                    raise OSError(f"audited artifact parts missing for {job['module']}")
+                for source, destination in zip(clean_parts, expected_parts, strict=True):
+                    os.replace(source, destination)
+        except OSError as error:
+            return LeckOutcome(Verdict.ERROR, "precompiled_cache_unusable", str(error), **stats)
+        return LeckOutcome(Verdict.ACCEPTED, **stats)
+
     async def verify_submission(
         self,
         *,
@@ -911,6 +1017,7 @@ class LeckRunner:
         precomputed_olean_digests: Mapping[str, OleanPartDigest] | None = None,
         cache_key_by_module: Mapping[str, str] | None = None,
         on_olean_hashed: Callable[[str, str, int], object] | None = None,
+        precompiled: bool = False,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
@@ -956,6 +1063,8 @@ class LeckRunner:
                 rel = relpath_from_module(mod_name).removeprefix("lean/")
                 olean = (out_root / rel).with_suffix(".olean")
                 if not olean.is_file():
+                    if precompiled:
+                        raise FileNotFoundError(f"prepared artifact missing for module {mod_name}")
                     continue
                 hash_items.append((mod_name, olean, olean_part_paths(olean)))
 
@@ -1005,7 +1114,7 @@ class LeckRunner:
             if not eff_uses_grh and entry_file.is_file():
                 try:
                     eff_uses_grh = any(
-                        is_grh_import(imp) for imp in parse_imports_fast(entry_file.read_text(encoding="utf-8"))
+                        is_grh_import(imp) for imp in parse_imports_path(entry_file)
                     )
                 except OSError:
                     pass
@@ -1043,9 +1152,17 @@ class LeckRunner:
 
         if stage_fn is not None and len(mod_names) > 1:
             stage_fn(f"hashing {len(mod_names)} modules for leck")
-        baseline_mods, uses_grh, prepared_mod_count, parts_reused, parts_hashed, prep_wall_s = await asyncio.to_thread(
-            _prepare_manifest_sync
-        )
+        try:
+            baseline_mods, uses_grh, prepared_mod_count, parts_reused, parts_hashed, prep_wall_s = await asyncio.to_thread(
+                _prepare_manifest_sync
+            )
+        except OSError as error:
+            if not precompiled:
+                raise
+            return LeckOutcome(
+                Verdict.ERROR, "precompiled_artifact_missing", str(error),
+                replay_ms=int((time.monotonic() - t0) * 1000),
+            )
         if prepared_mod_count > 1 or prep_wall_s >= 1.0:
             baseline_tag = "unified" if "Main" in baseline_mods else "standard"
             log_fn(

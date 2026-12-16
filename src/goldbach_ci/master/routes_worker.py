@@ -129,6 +129,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             base_snapshot_id=req.base_snapshot_id,
             wait_seconds=wait,
             supports_bundle_profiles=req.supports_bundle_profiles,
+            supports_precompiled=req.supports_precompiled,
         )
         if row is None:
             return Response(status_code=204)
@@ -183,6 +184,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             uses_grh=lease_uses_grh,
             compile_profile=row.get("compile_profile"),
             bundle_profile=row["bundle_profile"],
+            precompiled=bool(row.get("precompiled", 0)),
             lease_token=row["lease_token"],
             lease_expires_at=lease_exp,
             module=row["module"],

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -18,6 +20,7 @@ from ..shared.policy import (
     validate_statement_text,
 )
 from ..shared.protocol import (
+    BundleProfile,
     JobCancelRequest,
     JobCancelResponse,
     JobDetailResponse,
@@ -64,6 +67,11 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         except Exception as exc:
             return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
         parse_ms = int((time.monotonic() - t0) * 1000)
+
+        if parsed.precompiled and parsed.kind == "check_statement":
+            return _err(422, "precompiled_not_supported", "precompiled attachments require a proof bundle")
+        if parsed.precompiled and parsed.bundle_profile != BundleProfile.ADMIN:
+            return _err(422, "precompiled_requires_admin", "precompiled attachments require the admin bundle profile")
 
         if parsed.tier not in cfg.tiers:
             if not (cfg.route_all_to_grh and parsed.tier == "standard" and cfg.grh_tier in cfg.tiers):
@@ -162,14 +170,23 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             if parsed.bundle_sha256 and actual_sha != parsed.bundle_sha256.lower():
                 return _err(422, "bundle_sha256_mismatch", f"expected {parsed.bundle_sha256}, got {actual_sha}")
 
-            guard = await asyncio.to_thread(
-                validate_bundle,
-                raw_archive,
-                expected_module=parsed.module,
-                expected_entry_file=parsed.entry_file,
-                main_community_graph=snap.community_graph,
-                bundle_profile=parsed.bundle_profile,
-            )
+            with tempfile.TemporaryDirectory(prefix="bundle-", dir=Path(cfg.db_path).parent) as sources:
+                guard = await asyncio.to_thread(
+                    validate_bundle,
+                    raw_archive,
+                    expected_module=parsed.module,
+                    expected_entry_file=parsed.entry_file,
+                    main_community_graph=snap.community_graph,
+                    bundle_profile=parsed.bundle_profile,
+                    precompiled=parsed.precompiled,
+                    source_root=Path(sources),
+                )
+                file_count = len(guard.files or {})
+                total_source_bytes = sum(
+                    raw.stat().st_size if isinstance(raw, Path) else len(raw)
+                    for raw in (guard.files or {}).values()
+                )
+                guard.files = None
             if not guard.ok:
                 if snap.main_sha is None and all(v.code == "unknown_external_import" for v in guard.violations):
                     return _err(
@@ -187,8 +204,6 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             bundle_sha = actual_sha
             bundle_key = f"bundles/{parsed.job_id}/{actual_sha}.tar.gz"
             await master_storage.put_bytes(bundle_key, raw_archive)
-            file_count = len(guard.files or {})
-            total_source_bytes = sum(len(raw) for raw in (guard.files or {}).values())
             submission_dag = guard.submission_dag or {}
             external_dag = dict(guard.external_dag or {})
             uses_grh = uses_grh or guard.uses_grh
@@ -318,6 +333,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             priority=parsed.priority,
             compile_profile=norm_compile_profile,
             bundle_profile=parsed.bundle_profile,
+            precompiled=parsed.precompiled,
             extra_compile_timeout_s=parsed.extra_compile_timeout_s,
             extra_replay_timeout_s=parsed.extra_replay_timeout_s,
             timeout_boost_reason=parsed.timeout_boost_reason,

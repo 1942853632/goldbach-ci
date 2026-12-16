@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import filecmp
 import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -21,7 +23,7 @@ from typing import Any
 import httpx2
 
 from ..shared.config import GitHubSyncConfig
-from ..shared.hashing import sha256_bytes
+from ..shared.hashing import sha256_bytes, sha256_file
 from ..shared.policy import extract_and_validate_tar_gz, module_from_relpath, parse_imports_fast, relpath_from_module
 from ..shared.protocol import BundleProfile
 
@@ -605,7 +607,10 @@ class ProofRepoManager:
             for job, bundle_bytes in pending_jobs:
                 job_id = job["job_id"]
                 files, violations = extract_and_validate_tar_gz(
-                    bundle_bytes, bundle_profile=BundleProfile(job.get("bundle_profile", BundleProfile.STANDARD))
+                    bundle_bytes,
+                    bundle_profile=BundleProfile(job.get("bundle_profile", BundleProfile.STANDARD)),
+                    precompiled=bool(job.get("precompiled", 0)),
+                    source_root=Path(tempfile.mkdtemp(prefix="sources-", dir=tmp)),
                 )
                 if violations or not files:
                     results.append(
@@ -622,9 +627,21 @@ class ProofRepoManager:
                 for rel in files:
                     target = work / rel
                     if target.exists():
-                        existing = target.read_bytes()
-                        if existing != files[rel] and b"sorry" not in existing:
-                            conflicts.append(rel)
+                        source = files[rel]
+                        identical = (
+                            filecmp.cmp(target, source, shallow=False)
+                            if isinstance(source, Path) else sha256_file(target) == sha256_bytes(source)
+                        )
+                        if identical:
+                            continue
+                        tail = b""
+                        with target.open("rb") as existing:
+                            for chunk in iter(lambda: existing.read(1024 * 1024), b""):
+                                if b"sorry" in tail + chunk:
+                                    break
+                                tail = chunk[-4:]
+                            else:
+                                conflicts.append(rel)
                 if conflicts:
                     results.append(
                         {
@@ -639,7 +656,10 @@ class ProofRepoManager:
                     for rel, content in sorted(files.items()):
                         dst = work / rel
                         dst.parent.mkdir(parents=True, exist_ok=True)
-                        dst.write_bytes(content)
+                        if isinstance(content, Path):
+                            shutil.copyfile(content, dst)
+                        else:
+                            dst.write_bytes(content)
                     # An extended bundle can exceed the system argument length limit.
                     pathspec = Path(tmp) / "paths"
                     pathspec.write_bytes(b"".join(path.encode("utf-8") + b"\0" for path in sorted(files)))

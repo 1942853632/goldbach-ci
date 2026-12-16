@@ -6,12 +6,14 @@ import gzip
 import io
 import tarfile
 import time
+from dataclasses import replace
 
 import jwt
 import pytest
 
 from goldbach_ci.master.jwt_auth import JwtAuthError, issue_worker_jwt, verify_worker_jwt
 from goldbach_ci.shared.policy import (
+    BUNDLE_LIMITS,
     EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
     MAX_SINGLE_FILE_BYTES,
     extract_and_validate_tar_gz,
@@ -121,9 +123,14 @@ def test_allows_128_bundle_files_and_rejects_129() -> None:
     assert res_extended.ok, res_extended.violations
 
 
-def test_extended_tar_budget_counts_headers_padding_and_trailing_data() -> None:
+def test_extended_tar_budget_counts_headers_padding_and_trailing_data(monkeypatch: pytest.MonkeyPatch) -> None:
     entry = "lean/Conjectures/Cuts/TaskBig.lean"
     size = EXTENDED_BUNDLE_DECOMPRESSED_BYTES
+    monkeypatch.setitem(
+        BUNDLE_LIMITS,
+        BundleProfile.ADMIN,
+        replace(BUNDLE_LIMITS[BundleProfile.ADMIN], max_decompressed_bytes=size),
+    )
     data = b" " * (size - 3 * tarfile.BLOCKSIZE)
     archive = make_targz({entry: data})
     assert len(gzip.decompress(archive)) == size

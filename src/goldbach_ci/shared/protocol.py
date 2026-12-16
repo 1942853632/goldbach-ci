@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 class BundleProfile(StrEnum):
     STANDARD = "standard"
     EXTENDED = "extended"
+    PUBLISH = "publish"
     ADMIN = "admin"
 
 
@@ -148,7 +149,7 @@ class ArtifactDescriptor(BaseModel):
     sha256: str
     md5_b64: str | None = None
     is_dep_rebuild: bool = False
-    compression: str = ""
+    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
 
 
 class PresignedGrant(BaseModel):
@@ -159,7 +160,7 @@ class PresignedGrant(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     size_bytes: int | None = None
     sha256: str | None = None
-    compression: str = ""
+    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
     expires_at: datetime
 
 
@@ -308,6 +309,7 @@ class JobSubmitMeta(BaseModel):
     task_id: str
     kind: Literal["verify_proof", "check_statement", "refute"]
     bundle_profile: BundleProfile = BundleProfile.STANDARD
+    precompiled: bool = False
     tier: str = "standard"
     priority: int = Field(default=0, ge=0, le=10)
     compile_profile: str | None = None
@@ -482,6 +484,7 @@ class WorkerLeaseRequest(BaseModel):
     max_cpus: float | None = None
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
+    supports_precompiled: bool = False
 
 
 class WorkerLeaseResponse(BaseModel):
@@ -497,6 +500,7 @@ class WorkerLeaseResponse(BaseModel):
     module: str
     entry_file: str | None = None
     bundle_profile: BundleProfile = BundleProfile.STANDARD
+    precompiled: bool = False
     frozen_statement: str = ""
     statement_sha256: str = ""
     statement_imports: list[str] = Field(default_factory=list)
@@ -576,7 +580,7 @@ class UploadedItem(BaseModel):
     module: str = ""
     size_bytes: int
     sha256: str
-    compression: str = ""
+    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
 
 
 class CacheUploadedRequest(BaseModel):

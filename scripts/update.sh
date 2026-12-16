@@ -7,9 +7,11 @@ set -euo pipefail
 #   sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref 4.0.0-beta.2     # checkout specific release tag & restart
 #   sudo bash /opt/goldbach-ci-v4/scripts/update.sh --role master          # master only (<1s)
 #   sudo bash /opt/goldbach-ci-v4/scripts/update.sh --role workers         # workers only (graceful drain)
+#   sudo bash /opt/goldbach-ci-v4/scripts/update.sh --worker grh-1         # restart one worker after syncing code
 
 REF="main"
 ROLE="all"
+WORKER_ID=""
 UV_INDEX="${UV_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 
 while [[ $# -gt 0 ]]; do
@@ -20,6 +22,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --role)
       ROLE="${2:?missing --role value (all|master|workers)}"
+      shift 2
+      ;;
+    --worker)
+      WORKER_ID="${2:?missing --worker value}"
+      ROLE="workers"
       shift 2
       ;;
     --index-url)
@@ -36,6 +43,21 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$ROLE" != "all" && "$ROLE" != "master" && "$ROLE" != "workers" ]]; then
+  echo "[update] ERROR: invalid role '${ROLE}' (expected all, master, or workers)" >&2
+  exit 1
+fi
+
+if [[ -n "$WORKER_ID" && ! "$WORKER_ID" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+  echo "[update] ERROR: invalid worker id '${WORKER_ID}'" >&2
+  exit 1
+fi
+
+if [[ -n "$WORKER_ID" && "$ROLE" != "workers" ]]; then
+  echo "[update] ERROR: --worker can only be used with --role workers" >&2
+  exit 1
+fi
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$APP_DIR"
@@ -79,7 +101,15 @@ if [[ "$ROLE" == "all" || "$ROLE" == "master" ]]; then
 fi
 
 if [[ "$ROLE" == "all" || "$ROLE" == "workers" ]]; then
-  if [[ -n "$(systemctl list-units --type=service --all 'goldbach-ci-worker@*' --no-legend --no-pager 2>/dev/null || true)" ]]; then
+  if [[ -n "$WORKER_ID" ]]; then
+    WORKER_UNIT="goldbach-ci-worker@${WORKER_ID}.service"
+    if [[ -z "$(systemctl list-units --type=service --all "$WORKER_UNIT" --no-legend --no-pager 2>/dev/null || true)" ]]; then
+      echo "[update] ERROR: Worker unit '${WORKER_UNIT}' is not installed" >&2
+      exit 1
+    fi
+    echo "[update] Gracefully restarting Worker ${WORKER_ID} (in-flight job finishes before restart)..."
+    sudo systemctl restart "$WORKER_UNIT"
+  elif [[ -n "$(systemctl list-units --type=service --all 'goldbach-ci-worker@*' --no-legend --no-pager 2>/dev/null || true)" ]]; then
     echo "[update] Gracefully restarting Workers (in-flight jobs finish before restart)..."
     sudo systemctl restart 'goldbach-ci-worker@*'
   fi

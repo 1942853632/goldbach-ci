@@ -278,6 +278,7 @@ class MasterRuntime:
         base_snapshot_id: str | None,
         wait_seconds: int,
         supports_bundle_profiles: bool = False,
+        supports_precompiled: bool = False,
     ) -> dict[str, Any] | None:
         """Long-poll for a queued job matching tier with instant asyncio.Event wakeup."""
         clamped_wait = max(0, min(wait_seconds, 30))
@@ -293,6 +294,7 @@ class MasterRuntime:
                 base_snapshot_id=base_snapshot_id,
                 lease_timeout_s=self.cfg.lease_timeout_s,
                 supports_bundle_profiles=supports_bundle_profiles,
+                supports_precompiled=supports_precompiled,
                 max_concurrent_boosted_global=tb_policy.max_concurrent_boosted_global,
                 max_concurrent_boosted_per_submitter=tb_policy.max_concurrent_boosted_per_submitter,
                 max_concurrent_priority_global=pq_policy.max_concurrent_priority_global,
