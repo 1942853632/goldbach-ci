@@ -30,17 +30,18 @@ lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"
 expected_lean_version = "4.36.0"
-# 默认关闭。仅用于 Linux x86_64 systemd canary；lean_bin 须为绝对路径。
-# 正式结果和上传之后串行复核，结果只写 Worker 日志；源码 native 编译请填本机 SHA-256 pins。
-# leck_kernel_shadow_dir = "/opt/goldbach-toolchains/leck-v0.5.4-native"
+# 默认开启（4j4t）；如需关闭，在 worker.toml 设置为 false 并重启 Worker。
+# 仅在 Linux x86_64 systemd 上复核已上报的正式通过结果，只写 Worker 日志。
+# 需预装固定版本；未安装则跳过。lean_bin 须指向真实 Lean 工具链（可经 PATH 查找，不支持 elan 代理）。
+leck_kernel_shadow_enabled = true
+# leck_kernel_shadow_dir = "/opt/goldbach-toolchains/leck-v0.5.4"
 # leck_kernel_shadow_jobs = 4
 # leck_kernel_shadow_threads = 4
-# leck_kernel_shadow_max_cpus = 16.0
-# leck_kernel_shadow_memory_mb = 16384
+# leck_kernel_shadow_max_cpus = 0.0  # 0 时按并发乘积估算；始终受任务 CPU 配额限制
+# leck_kernel_shadow_memory_mb = 8192
 # leck_kernel_shadow_timeout_s = 120
-# [leck_kernel_shadow_pins]
-# leck = "<sha256>"
-# leck-worker = "<sha256>"
+# 使用 native 编译时，改用对应目录并填写两个本机 SHA-256：
+# leck_kernel_shadow_pins = { leck = "<sha256>", leck-worker = "<sha256>" }
 
 # 可选本机硬上限（最终与 Master 档位配额取 min）
 # max_cpus = 8

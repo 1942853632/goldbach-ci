@@ -8,6 +8,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -110,8 +111,21 @@ async def observe_kernel_shadow(
     import fcntl
 
     prepared = work_dir / "prepared.json"
-    if not prepared.is_file():
+    if stop_event.is_set() or not prepared.is_file():
         return
+    release = Path(cfg.leck_kernel_shadow_dir)
+    if not release.is_absolute():
+        raise ValueError("leck_kernel_shadow_dir must be absolute")
+    if not release.is_dir():
+        LOG.info("Leck kernel shadow job=%s skipped=release_unavailable path=%s", job_id, release)
+        return
+
+    lean_exe = shutil.which(cfg.lean_bin)
+    lean = Path(lean_exe).resolve() if lean_exe else None
+    if lean is None or not (lean.parent.parent / "lib" / "lean" / "Init.olean").is_file():
+        LOG.info("Leck kernel shadow job=%s skipped=lean_sysroot_unavailable lean_bin=%s", job_id, cfg.lean_bin)
+        return
+
     # One observation per host; no backlog. The lock is outside the sandbox and job directory.
     fd = os.open("/run/lock/goldbach-ci-leck-shadow.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
     try:
@@ -120,22 +134,15 @@ async def observe_kernel_shadow(
         except BlockingIOError:
             LOG.info("Leck kernel shadow job=%s skipped=busy", job_id)
             return
-        bin_dir = await asyncio.to_thread(
-            _verified_bin_dir, Path(cfg.leck_kernel_shadow_dir), cfg.leck_kernel_shadow_pins
-        )
-        lean = Path(cfg.lean_bin)
-        if not lean.is_absolute() or stop_event.is_set():
+        bin_dir = await asyncio.to_thread(_verified_bin_dir, release, cfg.leck_kernel_shadow_pins)
+        if stop_event.is_set():
             return
-        lean = lean.resolve(strict=True)
         scratch_mb = min(2048, limits.memory_mb // 4)
         if scratch_mb < 256:
             return
         eff_j = max(1, min(16, int(cfg.leck_kernel_shadow_jobs)))
         eff_t = max(1, min(16, int(cfg.leck_kernel_shadow_threads)))
-        if cfg.leck_kernel_shadow_max_cpus > 0:
-            cpus_cap = float(cfg.leck_kernel_shadow_max_cpus)
-        else:
-            cpus_cap = min(float(eff_j * eff_t), float(limits.cpus))
+        cpus_cap = min(cfg.leck_kernel_shadow_max_cpus or float(eff_j * eff_t), limits.cpus)
         mem_cap = min(max(1024, int(cfg.leck_kernel_shadow_memory_mb)), limits.memory_mb)
         seconds = min(max(10, int(cfg.leck_kernel_shadow_timeout_s)), limits.replay_timeout_s)
         sandbox = SandboxRunner(sandbox_user=cfg.sandbox_user, sandbox_slice=cfg.sandbox_slice)

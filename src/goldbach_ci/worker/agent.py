@@ -679,7 +679,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                         exc_info=True,
                     )
             if (
-                self.cfg.leck_kernel_shadow_dir
+                self.cfg.leck_kernel_shadow_enabled
+                and self.cfg.leck_kernel_shadow_dir
                 and result_resp.recorded
                 and not self.cfg.mock_executor
                 and lease.kind in (JobKind.VERIFY_PROOF, JobKind.REFUTE)

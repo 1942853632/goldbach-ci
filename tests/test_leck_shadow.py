@@ -18,6 +18,19 @@ from goldbach_ci.worker import leck_shadow as shadow_mod
 from goldbach_ci.worker.sandbox import ExecResult
 
 
+def test_shadow_default_and_toml_opt_out(tmp_path: Path) -> None:
+    cfg = WorkerConfig.load()
+    assert cfg.leck_kernel_shadow_enabled
+    assert cfg.leck_kernel_shadow_dir == "/opt/goldbach-toolchains/leck-v0.5.4"
+    assert (cfg.leck_kernel_shadow_jobs, cfg.leck_kernel_shadow_threads) == (4, 4)
+
+    toml = tmp_path / "worker.toml"
+    toml.write_text('leck_kernel_shadow_enabled = false\nleck_kernel_shadow_dir = "/opt/native"\n', encoding="utf-8")
+    disabled = WorkerConfig.load(toml)
+    assert not disabled.leck_kernel_shadow_enabled
+    assert disabled.leck_kernel_shadow_dir == "/opt/native"
+
+
 def test_verified_bin_dir_accepts_custom_native_pins(tmp_path: Path) -> None:
     rel = tmp_path / "leck-v0.5.4-native"
     bin_dir = rel / "bin"
@@ -45,6 +58,36 @@ def test_verified_bin_dir_accepts_custom_native_pins(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("release_exists", [False, True])
+async def test_shadow_skips_unavailable_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, release_exists: bool,
+) -> None:
+    release = tmp_path / "release"
+    if release_exists:
+        release.mkdir()
+    (tmp_path / "prepared.json").touch()
+    proxy = tmp_path / "lean"
+    proxy.touch()
+    monkeypatch.setattr(shadow_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(shadow_mod.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(shadow_mod.shutil, "which", lambda _binary: str(proxy))
+
+    with caplog.at_level("INFO", logger=shadow_mod.LOG.name):
+        await shadow_mod.observe_kernel_shadow(
+            cfg=WorkerConfig(leck_kernel_shadow_dir=str(release)),
+            work_dir=tmp_path,
+            base_dir=tmp_path,
+            limits=ResourceLimits(cpus=4, memory_mb=8192, compile_timeout_s=600, replay_timeout_s=600),
+            module="Conjectures.Test.Demo",
+            job_id="job_shadow_test",
+            stop_event=asyncio.Event(),
+        )
+
+    reason = "lean_sysroot_unavailable" if release_exists else "release_unavailable"
+    assert f"skipped={reason}" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -57,6 +100,10 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
     lean_bin = tmp_path / "lean" / "bin" / "lean"
     lean_bin.parent.mkdir(parents=True)
     lean_bin.write_bytes(b"fake-lean")
+    sysroot_lib = lean_bin.parent.parent / "lib" / "lean"
+    sysroot_lib.mkdir(parents=True)
+    (sysroot_lib / "Init.olean").touch()
+    monkeypatch.setattr(shadow_mod.shutil, "which", lambda binary: str(lean_bin) if binary == "lean" else None)
 
     work_dir = tmp_path / "work"
     work_dir.mkdir()
@@ -96,7 +143,7 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
         sandbox="systemd",
         sandbox_user="goldbach-sandbox",
         sandbox_slice="goldbach-ci-workers.slice",
-        lean_bin=str(lean_bin),
+        lean_bin="lean",
         leck_kernel_shadow_dir=str(rel),
         leck_kernel_shadow_pins={
             "leck": sha256_file(bin_dir / "leck"),
@@ -126,7 +173,7 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
     assert "-t4" in captured["cmd"]
     assert captured["kwargs"]["env"]["LECK_KERNEL"] == "independent"
     assert captured["kwargs"]["env"]["LEAN_NUM_THREADS"] == "4"
-    assert captured["kwargs"]["cpus_override"] == 16.0
+    assert captured["kwargs"]["cpus_override"] == 8.0
     assert captured["kwargs"]["memory_mb_override"] == 16384
     assert captured["kwargs"]["timeout_s"] == 120
     assert any(
